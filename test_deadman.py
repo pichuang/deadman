@@ -1,16 +1,23 @@
 import asyncio
 from contextlib import suppress
+import fcntl
 import importlib.machinery
 import importlib.util
 import io
 import os
 from pathlib import Path
+import pty
+import select
 import shutil
+import signal
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
+import termios
+import time
 import unittest
 from unittest import mock
 
@@ -26,7 +33,8 @@ HOST = "127.0.0.1"
 
 
 def parse_config(line):
-    return deadman.Deadman.gettargetlist(None, io.StringIO(line))
+    with io.StringIO(line) as config:
+        return deadman.Deadman.gettargetlist(config)
 
 
 def probe(port, check=None, host=HOST):
@@ -87,6 +95,133 @@ class ConfigTests(unittest.TestCase):
         self.assertNotEqual(original, target("dstport:443", "tls-insecure"))
         self.assertIn("tcp=dstport:443", str(original))
         self.assertIn("check=tls", str(original))
+
+
+class DisplayTests(unittest.TestCase):
+    def test_address_format(self):
+        for addr, port, expected in (
+            (HOST, 443, "127.0.0.1:443"),
+            ("2001:db8::1", 53, "[2001:db8::1]:53"),
+            ("host.example.invalid", 8080, "host.example.invalid:8080"),
+            ("2001:db8::1", None, "2001:db8::1"),
+        ):
+            with self.subTest(addr=addr, port=port):
+                self.assertEqual(deadman.display_address(addr, port), expected)
+
+        for addr, suffix in (("subdomain." * 6 + "example.invalid", ":65535"),
+                             ("fe80::" + "abcd:" * 9 + "1", "]:65535")):
+            short = deadman.display_address(addr, 65535)
+            self.assertEqual(len(short), deadman.MAX_ADDRESS_LENGTH)
+            self.assertIn("..", short)
+            self.assertTrue(short.endswith(suffix))
+
+    def test_scroll_clamps_to_viewport(self):
+        self.assertEqual(deadman.clamp_scroll(-1, 40, 10), 0)
+        self.assertEqual(deadman.clamp_scroll(5, 40, 10), 5)
+        self.assertEqual(deadman.clamp_scroll(40, 40, 10), 30)
+        self.assertEqual(deadman.clamp_scroll(30, 40, 13), 27)
+        self.assertEqual(deadman.clamp_scroll(30, 3, 10), 0)
+        self.assertEqual(deadman.clamp_scroll(30, 40, 0), 0)
+
+    def test_cli_mode(self):
+        for flags, as_async in (([], True), (["-a"], True), (["--async-mode"], True),
+                                (["--sync"], False), (["--sync", "-a"], False)):
+            with self.subTest(flags=flags):
+                self.assertEqual(deadman.parse_args([*flags, "-"]).async_mode, as_async)
+
+
+class PtyTests(unittest.TestCase):
+    def test_scroll_while_probing_and_clamp_after_resize_and_reload(self):
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+            listener.bind((HOST, 0))
+            listener.listen(64)
+            listener.settimeout(1)
+            port = listener.getsockname()[1]
+            config = Path(directory, "targets")
+            logdir = Path(directory, "logs")
+            names = {1: "FIRST-ROW", 10: "LAST-INITIAL", 11: "SCROLL-IN",
+                     28: "RESIZE-ROW", 40: "END-ROW"}
+            config.write_text("".join(
+                f"{names.get(i, f'target-{i:02}')} {HOST} tcp=dstport:{port} check=http,/,200\n"
+                for i in range(1, 41)))
+
+            def window_size(rows):
+                return struct.pack("HHHH", rows, 80, 0, 0)
+
+            pid, fd = pty.fork()
+            if pid == 0:
+                try:
+                    fcntl.ioctl(0, termios.TIOCSWINSZ, window_size(15))
+                    env = dict(os.environ, TERM="xterm", PYTHONDONTWRITEBYTECODE="1")
+                    launcher = ("import runpy, socket, sys; "
+                                "socket.gethostbyname = lambda host: '127.0.0.1'; "
+                                "sys.argv = sys.argv[1:]; "
+                                "runpy.run_path(sys.argv[0], run_name='__main__')")
+                    os.execve(sys.executable, [sys.executable, "-c", launcher,
+                                              loader.path, "--logging", str(logdir),
+                                              str(config)], env)
+                finally:
+                    os._exit(127)
+
+            def read_until(marker, timeout=1):
+                end = time.monotonic() + timeout
+                output = b""
+                while marker not in output:
+                    remaining = max(0, end - time.monotonic())
+                    ready, _, _ = select.select([fd], [], [], remaining)
+                    if not ready:
+                        self.fail(f"{marker!r} missing from terminal output {output!r}")
+                    data = os.read(fd, 65536)
+                    if not data:
+                        self.fail(f"deadman exited before displaying {marker!r}: {output!r}")
+                    output += data
+                return output
+
+            try:
+                initial = read_until(b"LAST-INITIAL")
+                self.assertIn(b"[1-10/40]", initial)
+                self.assertNotIn(b"SCROLL-IN", initial)
+                self.assertNotIn(b"END-ROW", initial)
+                with listener.accept()[0]:
+                    start = time.monotonic()
+                    os.write(fd, b"\x1bOB")  # Down in xterm application keypad mode.
+                    read_until(b"SCROLL-IN")
+                    self.assertLess(time.monotonic() - start, 0.2)
+                    os.write(fd, b"\x1bOF")  # End
+                    read_until(b"END-ROW")
+                    os.write(fd, b"\x1bOH")  # Home
+                    read_until(b"FIRST-ROW")
+                    os.write(fd, b"\x1bOF")
+                    read_until(b"END-ROW")
+
+                    fcntl.ioctl(fd, termios.TIOCSWINSZ, window_size(18))
+                    os.kill(pid, signal.SIGWINCH)
+                    read_until(b"RESIZE-ROW")
+
+                    config.write_text(f"NEW-ROW {HOST} tcp=dstport:{port}\n---\n")
+                    os.kill(pid, signal.SIGHUP)
+                    read_until(b"NEW-ROW")
+
+                    hidden_log = logdir / "target-20"
+                    end = time.monotonic() + 4
+                    while time.monotonic() < end:
+                        if hidden_log.exists() and hidden_log.read_text().endswith(" 0 0 1\n"):
+                            break
+                        time.sleep(0.025)
+                    else:
+                        self.fail("off-screen target was not probed and logged")
+
+                    exited, status = os.waitpid(pid, os.WNOHANG)
+                    if exited:
+                        pid = None
+                        self.fail(f"deadman exited with wait status {status}")
+            finally:
+                # Close the master first so the child cannot hang draining terminal output.
+                os.close(fd)
+                if pid is not None and os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    with suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
 
 
 class TcpServerTests(unittest.IsolatedAsyncioTestCase):

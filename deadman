@@ -20,10 +20,10 @@ import argparse
 import asyncio
 import ssl
 import struct
-from contextlib import suppress
+import threading
+from contextlib import nullcontext, suppress
 from functools import lru_cache
 from subprocess import DEVNULL, PIPE, getoutput
-import _thread
 from shutil import which
 
 
@@ -55,9 +55,9 @@ def get_title_hostinfo(with_wheel = False):
 
 
 ARROW = " > "
-REAR  = "   "
 PING_INTERVAL = 0.05
 PING_ALLTARGET_INTERVAL = 1
+KEY_POLL_INTERVAL = 0.025
 MAX_HOSTNAME_LENGTH = 20
 MAX_ADDRESS_LENGTH = 40
 RESULT_STR_LENGTH = 10
@@ -83,6 +83,39 @@ PING_SSH_FAILED   = -3
 LOGDIR = ""
 BLINK_ARROW = False
 # ToDo: cleanup arguments handling
+
+
+def display_address(address, port = None, limit = MAX_ADDRESS_LENGTH):
+    head, tail = "", ""
+    if port is not None:
+        if ":" in address:
+            head, tail = "[", "]:%d" % port
+        else:
+            tail = ":%d" % port
+
+    width = max(0, limit - len(head) - len(tail))
+    if len(address) > width:
+        if width <= 2:
+            address = ".."[:width]
+        else:
+            left = (width - 1) // 2
+            right = width - 2 - left
+            address = address[:left] + ".." + (address[-right:] if right else "")
+    return head + address + tail
+
+
+def clamp_scroll(offset, total_rows, visible_rows):
+    if visible_rows <= 0:
+        return 0
+    return min(max(0, offset), max(0, total_rows - visible_rows))
+
+
+def log_pingtarget(name, sample):
+    if not LOGDIR:
+        return
+    os.makedirs(LOGDIR, exist_ok = True)
+    with open(LOGDIR + "/" + name, "a") as logfile:
+        logfile.write("%s %s %s %s\n" % (datetime.datetime.now(), *sample))
 
 
 def parse_tcp_options(tcp, check):
@@ -308,10 +341,12 @@ class PingTarget:
     def send(self):
         asyncio.run(self.async_send())
 
-    async def async_send(self):
+    async def async_send(self, lock = None):
         res = await self.ping.async_send()
-        self.snt += 1
-        self.consume_ping_result(res)
+        with lock if lock is not None else nullcontext():
+            self.snt += 1
+            self.consume_ping_result(res)
+            return self.rtt, self.avg, self.snt
 
     def consume_ping_result(self, res):
         if res.success:
@@ -691,92 +726,65 @@ class CursesCtrl():
 
     def __init__(self, stdscr):
         self.stdscr = stdscr
-        return
-
-    def key_thread(self, *args):
-
-        while True:
-            ch = self.stdscr.getch()
-
-            if ch == ord('r'):
-                for idx, target in enumerate(args, 1):
-                    if target == SEPARATOR:
-                        continue
-
-                    target.refresh()
-                    self.erase_pingtarget(idx)
-                    self.print_pingtarget(target, idx)
-
+        self.offset = 0
 
     def update_info(self, targets):
-
-        # update start point and string length
         self.y, self.x = self.stdscr.getmaxyx()
+        self.total_rows = len(targets)
+        self.visible_rows = max(0, self.y - TITLE_VERTIC_LENGTH - 1)
+        self.offset = clamp_scroll(self.offset, self.total_rows, self.visible_rows)
 
-        # update arrow
-        self.start_arrow = 0
-        self.length_arrow = len(ARROW)
-
-        # update hostname
-        hlen = len("HOSTNAME ")
+        hlen = len("HOSTNAME")
+        alen = len("ADDRESS")
         for target in targets:
-            if target == SEPARATOR: continue
-            if hlen < len(target.name): hlen = len(target.name)
-        if hlen > MAX_HOSTNAME_LENGTH: hlen = MAX_HOSTNAME_LENGTH
-
-        self.start_hostname = self.start_arrow + self.length_arrow
+            if target is not SEPARATOR:
+                hlen = max(hlen, len(target.name))
+                alen = max(alen, len(display_address(target.addr, target.ping.tcp_port)))
+        hlen = min(hlen, MAX_HOSTNAME_LENGTH)
+        values_width = len(" LOSS  RTT  AVG  SNT  ")
+        # Leave room for values and history without overwriting the address.
+        min_history = 10
+        available = self.x - len(ARROW) - values_width - min_history - 3
+        hlen = min(hlen, max(len("HOSTNAME"), available - alen))
+        alen = min(alen, max(len("[0]:65535"), available - hlen))
+        self.start_hostname = len(ARROW)
         self.length_hostname = hlen
-
-        # update address
-        alen = len("ADDRESS ")
-        for target in targets:
-            if target == SEPARATOR: continue
-            if alen < len(target.addr): alen = len(target.addr)
-        if alen > MAX_ADDRESS_LENGTH: alen = MAX_ADDRESS_LENGTH
-        else: alen += 5
-
         self.start_address = self.start_hostname + self.length_hostname + 1
         self.length_address = alen
-
-        # update reference
         self.ref_start = self.start_address + self.length_address + 1
-        self.ref_length = len(" LOSS  RTT  AVG  SNT")
-
-        # update result
-        self.res_start = self.ref_start + self.ref_length + 2
-        self.res_length = self.x - (self.ref_start + self.ref_length + 2)
-
-        # reverse
-        if self.res_length < 10:
-            rev = 10 - self.res_length + len(ARROW)
-            self.ref_start -= rev
-            self.res_start -= rev
-            self.res_length = 10
+        self.res_start = self.ref_start + values_width
 
         global RESULT_STR_LENGTH
-        RESULT_STR_LENGTH = self.res_length
+        RESULT_STR_LENGTH = max(min_history, self.x - self.res_start - 1)
 
-        return
+    def resize(self, targets):
+        size = os.get_terminal_size()
+        if size.lines and size.columns and (size.lines, size.columns) != self.stdscr.getmaxyx():
+            curses.resizeterm(size.lines, size.columns)
+        self.update_info(targets)
 
-    def reinit(self):
-        curses.endwin()
-        self.stdscr = curses.initscr()
-        self.stdscr.clear()
+    def scroll(self, key):
+        delta = {curses.KEY_UP: -1, ord('k'): -1,
+                 curses.KEY_DOWN: 1, ord('j'): 1,
+                 curses.KEY_PPAGE: -self.visible_rows, curses.KEY_NPAGE: self.visible_rows}
+        if key == curses.KEY_HOME:
+            offset = 0
+        elif key == curses.KEY_END:
+            offset = self.total_rows
+        elif key in delta:
+            offset = self.offset + delta[key]
+        else:
+            return False
+        offset = clamp_scroll(offset, self.total_rows, self.visible_rows)
+        if offset == self.offset:
+            return False
+        self.offset = offset
+        return True
 
-    def refresh(self):
-        self.stdscr.refresh()
-
-    def waddstr(self, *args):
-
-        # wrapper for stdscr.addstr
-
-        try:
-            if len(args) == 3:
-                self.stdscr.addstr(args[0], args[1], args[2])
-            if len(args) > 3:
-                self.stdscr.addstr(args[0], args[1], args[2], args[3])
-        except curses.error:
-            pass
+    def waddstr(self, y, x, text, attr = 0):
+        if 0 <= y < self.y and 0 <= x < self.x - 1:
+            with suppress(curses.error):
+                self.stdscr.addnstr(y, x, text, self.x - x - 1, attr)
 
 
     def print_title(self, with_wheel = False):
@@ -791,20 +799,11 @@ class CursesCtrl():
 
         spacelen = self.x - (len(ARROW) + len(TITLE_VERSION))
         self.waddstr(1, spacelen, TITLE_VERSION, curses.A_BOLD)
-        self.waddstr(2, len(ARROW),
-                     "RTT Scale %dms. Keys: (r)efresh" % RTT_SCALE)
-        self.stdscr.move(0, 0)
-        self.stdscr.refresh()
-        return
-
-    def erase_title(self):
-        space = ""
-        for x in range(self.x):
-            space += " "
-        self.waddstr(0, 0, space)
-        self.waddstr(1, 0, space)
-        self.waddstr(2, 0, space)
-        return
+        keys = "RTT Scale %dms. Keys: (r)efresh" % RTT_SCALE
+        if 0 < self.visible_rows < self.total_rows:
+            keys += ", Up/Down scroll  [%d-%d/%d]" % (
+                self.offset + 1, self.offset + self.visible_rows, self.total_rows)
+        self.waddstr(2, len(ARROW), keys)
 
     def print_reference(self):
         hostname_str = "HOSTNAME"
@@ -821,28 +820,11 @@ class CursesCtrl():
         self.waddstr(TITLE_VERTIC_LENGTH, self.ref_start,
                      values_str, curses.A_BOLD)
 
-        self.stdscr.move(0, 0)
-        self.stdscr.refresh()
-        return
-
-    def erase_reference(self):
-        self.waddstr(TITLE_VERTIC_LENGTH, 0, " " * self.x)
-        return
-
-    def print_separator(self, number):
-        linenum = number + TITLE_VERTIC_LENGTH
-        self.waddstr(linenum, self.start_hostname, "-" * (self.x - self.start_hostname - len(ARROW)))
-        self.stdscr.move(0, 0)
-        self.stdscr.refresh()
-        return
-
-    def print_pingtarget(self, target, number):
+    def print_pingtarget(self, target, linenum, arrow):
         if target.state:
             line_color = curses.color_pair(DEFAULT_COLOR)
         else:
             line_color = curses.A_BOLD
-
-        linenum = number + TITLE_VERTIC_LENGTH
 
         # Print values
         values_str = " %3d%% %4d %4d %4d  " % (int(target.lossrate),
@@ -850,66 +832,35 @@ class CursesCtrl():
                                                target.avg,
                                                target.snt)
 
-        # Print ping line
+        if arrow:
+            self.waddstr(linenum, 0, ARROW)
         self.waddstr(linenum, self.start_hostname,
                      target.name[0:self.length_hostname], line_color)
         self.waddstr(linenum, self.start_address,
-                     target.addr[0:self.length_address], line_color)
-
+                     display_address(target.addr, target.ping.tcp_port, self.length_address),
+                     line_color)
         self.waddstr(linenum, self.ref_start, values_str, line_color)
 
-
-        for n in range(len(target.result)):
-            if not target.result[n] in ("X", "t", "s"):
+        for n, result in enumerate(target.result[:max(0, self.x - self.res_start - 1)]):
+            if result not in ("X", "t", "s"):
                 color = curses.color_pair(UP_COLOR)
             else:
                 color = curses.color_pair(DOWN_COLOR)
+            self.waddstr(linenum, self.res_start + n, result, color)
 
-            y, x = self.stdscr.getmaxyx()
-            if self.res_start + n > x:
-                continue
-            self.waddstr(linenum, self.res_start + n, target.result[n], color)
-
-        y, x = self.stdscr.getmaxyx()
-        self.waddstr(linenum, x - len(REAR), REAR)
-        
-        if LOGDIR in sys.argv:
-            filepath = LOGDIR + "/" + target.name
-            if os.path.isdir(LOGDIR) == False:
-                os.makedirs(LOGDIR)
-            f = open(filepath, 'a')
-            fline = (str(datetime.datetime.now()) + " " +
-                     str(target.rtt) + " " +
-                     str(target.avg) + " " +
-                     str(target.snt) + "\n")
-            f.write(fline)
-            f.close()
-        else:
-            pass 
-
+    def draw(self, targets, active, blink, with_wheel, message):
+        self.stdscr.erase()
+        self.print_title(with_wheel)
+        self.waddstr(3, self.start_hostname, message)
+        self.print_reference()
+        rows = targets[self.offset:self.offset + self.visible_rows]
+        for linenum, target in enumerate(rows, TITLE_VERTIC_LENGTH + 1):
+            if target is SEPARATOR:
+                self.waddstr(linenum, self.start_hostname, "-" * (self.x - len(ARROW) - 1))
+            else:
+                self.print_pingtarget(target, linenum, blink or target is active)
         self.stdscr.move(0, 0)
         self.stdscr.refresh()
-
-        return
-        
-    def print_arrow(self, number):
-        linenum = number + TITLE_VERTIC_LENGTH
-        self.waddstr(linenum, self.start_arrow, ARROW)
-        self.stdscr.move(0, 0)
-        self.stdscr.refresh()
-        return
-
-    def erase_arrow(self, number):
-        linenum = number + TITLE_VERTIC_LENGTH
-        self.waddstr(linenum, self.start_arrow, " " * len(ARROW))
-        self.stdscr.move(0, 0)
-        self.stdscr.refresh()
-        return
-
-    def erase_pingtarget(self, number):
-        linenum = number + TITLE_VERTIC_LENGTH
-        self.waddstr(linenum, 2, " " * self.x)
-        return
 
 
 class Deadman:
@@ -917,152 +868,140 @@ class Deadman:
     def __init__(self, stdscr, configfile):
 
         self.curs = CursesCtrl(stdscr)
-        self.configfile = configfile
+        self.configfile = configfile.name
         self.targets = []
+        self.screen_lock = threading.RLock()
+        self.stop_keys = threading.Event()
+        self.resize_requested = False
+        self.reload_requested = False
+        self.reload_error = ""
+        self.active = None
+        self.blink = False
+        self.with_wheel = False
 
-        self.addtargets()
+        self.addtargets(configfile)
 
         signal.signal(signal.SIGWINCH, self.refresh_window)
         signal.signal(signal.SIGHUP, self.updatetargets)
         signal.siginterrupt(signal.SIGHUP, False)
 
-        self.curs.print_title()
-
-        return
-
-    def addtargets(self):
+    def addtargets(self, configfile):
         newtargets = []
-        self.targetlist = self.gettargetlist(self.configfile)
+        with configfile:
+            targetlist = self.gettargetlist(configfile)
 
-        for name, addr, relay, source, tcp, check in self.targetlist:
-            osname = relay.get('os', OSNAME)
-
-            if re.fullmatch(r'-+', name):
-                pt = SEPARATOR
+        for name, addr, relay, source, tcp, check in targetlist:
+            if re.fullmatch(r"-+", name):
+                newtargets.append(SEPARATOR)
             else:
-                pt = PingTarget(name, addr, osname,
-                                relay = relay, source = source, tcp = tcp, check = check)
-            idx = -1
-            if pt in self.targets:
-                idx = self.targets.index(pt)
-                newtargets.append(self.targets[idx])
-            else:
-                newtargets.append(pt)
+                newtargets.append(PingTarget(name, addr, relay.get("os", OSNAME),
+                                             relay = relay, source = source,
+                                             tcp = tcp, check = check))
 
-        self.targets = newtargets
-        self.curs.update_info(self.targets)
-
-    def main(self):
-        asyncio.run(self._main())
-
-    async def _main(self):
-        _thread.start_new_thread(self.curs.key_thread, tuple(self.targets))
-
-        # print blank line
-        for idx, target in enumerate(self.targets, 1):
-            if target == SEPARATOR:
-                self.curs.print_separator(idx)
-            else:
-                self.curs.print_pingtarget(target, idx)
-
-        while True:
-
+        with self.screen_lock:
+            oldtargets = self.targets
+            self.targets = [oldtargets[oldtargets.index(pt)] if pt in oldtargets else pt
+                            for pt in newtargets]
+            self.reload_error = ""
             self.curs.update_info(self.targets)
-            self.curs.erase_title()
-            self.curs.print_title()
-            self.curs.erase_reference()
-            self.curs.print_reference()
+            self.redraw()
 
-            for idx, target in enumerate(self.targets, 1):
-                if target == SEPARATOR:
+    def redraw(self):
+        with self.screen_lock:
+            self.curs.draw(self.targets, self.active, self.blink, self.with_wheel,
+                           self.reload_error)
+
+    def key_thread(self):
+        while not self.stop_keys.is_set():
+            if self.reload_requested:
+                self.reload_requested = False
+                try:
+                    self.addtargets(open(self.configfile))
+                except (OSError, RuntimeError, UnicodeError) as exc:
+                    with self.screen_lock:
+                        self.reload_error = "Reload failed: %s" % exc
+                        self.redraw()
+
+            with self.screen_lock:
+                ch = self.curs.stdscr.getch()  # nodelay is set before the thread starts.
+                if self.resize_requested or ch == curses.KEY_RESIZE:
+                    self.resize_requested = False
+                    self.curs.resize(self.targets)
+                    self.redraw()
+                if ch == ord('r'):
+                    for target in self.targets:
+                        if target is not SEPARATOR:
+                            target.refresh()
+                    self.redraw()
+                elif self.curs.scroll(ch):
+                    self.redraw()
+
+            self.stop_keys.wait(KEY_POLL_INTERVAL)
+
+    def run(self, async_mode):
+        keys = threading.Thread(target = self.key_thread)
+        keys.start()
+        try:
+            asyncio.run(self.async_main() if async_mode else self.main())
+        finally:
+            self.stop_keys.set()
+            keys.join()
+
+    async def main(self):
+        while True:
+            with self.screen_lock:
+                targets = self.targets
+            for target in targets:
+                if target is SEPARATOR:
                     continue
-
-                self.curs.print_arrow(idx)
-                await target.async_send()
-                self.curs.erase_pingtarget(idx)
-                self.curs.print_pingtarget(target, idx)
+                with self.screen_lock:
+                    if targets is not self.targets:
+                        break
+                    self.active = target
+                    self.redraw()
+                sample = await target.async_send(self.screen_lock)
+                log_pingtarget(target.name, sample)
+                self.redraw()
                 await asyncio.sleep(PING_INTERVAL)
-                self.curs.erase_arrow(idx)
-
-            self.curs.print_arrow(idx)
+            with self.screen_lock:
+                self.active = None
+                self.redraw()
             await asyncio.sleep(PING_ALLTARGET_INTERVAL)
-            self.curs.erase_arrow(idx)
-            self.curs.erase_pingtarget(idx + 1)
 
     async def async_ping_targets(self):
-        await asyncio.gather(*[x.async_send() for x in self.targets if x != SEPARATOR])
+        with self.screen_lock:
+            targets = [target for target in self.targets if target is not SEPARATOR]
+        samples = await asyncio.gather(*(target.async_send(self.screen_lock)
+                                         for target in targets))
+        for target, sample in zip(targets, samples):
+            log_pingtarget(target.name, sample)
 
-    def async_main(self):
-        asyncio.run(self._async_main())
-
-    async def _async_main(self):
-        _thread.start_new_thread(self.curs.key_thread, tuple(self.targets))
-
-        # print blank line
-        for idx, target in enumerate(self.targets, 1):
-            if target == SEPARATOR:
-                self.curs.print_separator(idx)
-            else:
-                self.curs.print_pingtarget(target, idx)
-
-        # main loop
+    async def async_main(self):
         while True:
-            self.curs.update_info(self.targets)
+            with self.screen_lock:
+                self.with_wheel = True
+                self.blink = BLINK_ARROW
+                increment_global_step()
+                self.redraw()
 
-            increment_global_step()
-            self.curs.erase_title()
-            self.curs.print_title(with_wheel = True)
-
-            self.curs.erase_reference()
-            self.curs.print_reference()
-
-            if BLINK_ARROW:
-                for idx, target in enumerate(self.targets, 1):
-                    if target == SEPARATOR:
-                        continue
-
-                    self.curs.print_arrow(idx)
-
-            start = time.time()
+            start = time.monotonic()
             await self.async_ping_targets()
+            await asyncio.sleep(max(0, 1 - (time.monotonic() - start)))
 
-            elapsed = time.time() - start
-            if elapsed < 1.0:
-                await asyncio.sleep(1 - elapsed)
-
-            for idx, target in enumerate(self.targets, 1):
-                if target == SEPARATOR:
-                    continue
-
-                self.curs.erase_pingtarget(idx)
-                self.curs.print_pingtarget(target, idx)
-                if BLINK_ARROW:
-                    self.curs.erase_arrow(idx)
-
-            increment_global_step()
-            self.curs.erase_title()
-            self.curs.print_title(with_wheel = True)
+            with self.screen_lock:
+                self.blink = False
+                increment_global_step()
+                self.redraw()
             await asyncio.sleep(PING_ALLTARGET_INTERVAL)
 
-
     def refresh_window(self, signum, frame):
-        self.curs.reinit()
-        self.curs.update_info(self.targets)
-        self.curs.print_title()
-        self.curs.print_reference()
-
-        for idx, target in enumerate(self.targets, 1):
-            if target == SEPARATOR:
-                self.curs.print_separator(idx)
-            else:
-                self.curs.print_pingtarget(target, idx)
-
+        self.resize_requested = True
 
     def updatetargets(self, signum, frame):
-        self.addtargets()
-        self.curs.refresh()
+        self.reload_requested = True
  
-    def gettargetlist(self, configfile):
+    @staticmethod
+    def gettargetlist(configfile):
 
         targetlist = []
 
@@ -1104,8 +1043,6 @@ class Deadman:
             except RuntimeError as exc:
                 raise RuntimeError("line %d (%s): %s" % (lineno, name, exc)) from exc
             targetlist.append([name, addr, relay, source, tcp, check])
-
-        configfile.close()
 
         return targetlist
 
@@ -1150,6 +1087,9 @@ def pingcmd(osname, ipv):
 
 def main(stdscr, configfile, async_mode):
 
+    stdscr.keypad(True)
+    stdscr.nodelay(True)
+    curses.set_escdelay(int(KEY_POLL_INTERVAL * 1000))
     curses.start_color()
     curses.use_default_colors()
     curses.init_pair(DEFAULT_COLOR, -1, -1)
@@ -1161,13 +1101,30 @@ def main(stdscr, configfile, async_mode):
     """
 
     deadman = Deadman(stdscr, configfile)
-    if async_mode:
-        deadman.async_main()
-    else:
-        deadman.main()
+    deadman.run(async_mode)
 
     return
 
+
+def parse_args(argv = None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-s", "--scale", type = int, default = 10,
+                        help = "scale of ping RTT bar gap, default 10 (ms)")
+    parser.add_argument("-a", "--async-mode", action = "store_true", dest = "legacy_async_mode",
+                        help = "accepted for compatibility; asynchronous mode is the default")
+    parser.add_argument("--sync", action = "store_false", dest = "async_mode",
+                        help = "probe targets one at a time instead of concurrently")
+    parser.add_argument("-b", "--blink-arrow", action = "store_true",
+                        help = "blink arrow in async mode")
+    parser.add_argument("-l", "--logging", default = None, dest = "logdir",
+                        help = "directory for log files")
+    parser.add_argument("configfile", help = "config file for deadman")
+    args = parser.parse_args(argv)
+    try:
+        args.configfile = sys.stdin if args.configfile == "-" else open(args.configfile)
+    except OSError as exc:
+        parser.error(str(exc))
+    return args
 
 
 if __name__ == '__main__':
@@ -1176,19 +1133,7 @@ if __name__ == '__main__':
         print("%s is not supported" % OSNAME)
         sys.exit(0)
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-s", "--scale", type = int, default = 10,
-                        help = "scale of ping RTT bar gap, default 10 (ms)")
-    parser.add_argument("-a", "--async-mode", action = "store_true",
-                        help = "send ping asynchronously")
-    parser.add_argument("-b", "--blink-arrow", action = "store_true",
-                        help = "blink arrow in async mode")
-    parser.add_argument("-l", "--logging", default = None, dest = "logdir",
-                        help = "directory for log files")
-    parser.add_argument("configfile", type = argparse.FileType("r"),
-                        help = "config file for deadman")
-
-    args = parser.parse_args()
+    args = parse_args()
     RTT_SCALE = args.scale
     BLINK_ARROW = args.blink_arrow
     LOGDIR = args.logdir
