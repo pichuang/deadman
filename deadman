@@ -18,8 +18,11 @@ import datetime
 import signal
 import argparse
 import asyncio
-import concurrent.futures
-from subprocess import DEVNULL, PIPE, getoutput, getstatusoutput
+import ssl
+import struct
+from contextlib import suppress
+from functools import lru_cache
+from subprocess import DEVNULL, PIPE, getoutput
 import _thread
 from shutil import which
 
@@ -66,6 +69,8 @@ DOWN_COLOR = 3
 RTT_SCALE = 10
 
 SSH_CONNECT_TIMEOUT = 3
+TCP_CONNECT_TIMEOUT = 2
+TCP_PROBE_TIMEOUT = 3
 
 OSNAME = getoutput("uname -s")
 
@@ -78,6 +83,173 @@ PING_SSH_FAILED   = -3
 LOGDIR = ""
 BLINK_ARROW = False
 # ToDo: cleanup arguments handling
+
+
+def parse_tcp_options(tcp, check):
+    port = None
+    if tcp is not None:
+        match = re.fullmatch(r"dstport:0*([0-9]{1,5})", tcp)
+        if not match or not 1 <= int(match[1]) <= 65535:
+            raise RuntimeError("tcp requires dstport:N with a port from 1 to 65535")
+        port = int(match[1])
+
+    if check is None:
+        return port, ()
+    if port is None:
+        raise RuntimeError("check requires tcp=dstport:N")
+
+    spec = tuple(check.split(","))
+    kind, *args = spec
+    counts = {"tls": (0, 1), "tls-insecure": (0,), "http": (2,),
+              "https": (2,), "dns": (2,)}
+    if kind not in counts:
+        raise RuntimeError("unknown check %r" % kind)
+    if len(args) not in counts[kind] or not all(args):
+        raise RuntimeError("check %s expects %s non-empty argument(s)" %
+                           (kind, " or ".join(map(str, counts[kind]))))
+    if kind == "http" and not re.fullmatch(r"[1-5][0-9]{2}", args[1]):
+        raise RuntimeError("check http requires a valid HTTP status code")
+    if kind in ("http", "https") and not args[0].startswith("/"):
+        raise RuntimeError("check %s requires a path starting with /" % kind)
+    if kind == "dns":
+        try:
+            return port, (kind, dns_question(args[0]), args[1])
+        except ValueError as exc:
+            raise RuntimeError("check dns requires a valid query name") from exc
+    return port, spec
+
+
+@lru_cache(maxsize=2)
+def tcp_tls_context(verify):
+    if verify:
+        return ssl.create_default_context()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def dns_question(name):
+    labels = [label.encode("idna") for label in name.removesuffix(".").split(".")]
+    qname = b"".join(bytes([len(label)]) + label for label in labels) + b"\0"
+    if len(qname) > 255 or any(not 1 <= len(label) <= 63 for label in labels):
+        raise ValueError("invalid DNS name")
+    return qname + struct.pack("!HH", 1, 1)
+
+
+def dns_matches(message, query, prefix):
+    ident, flags, questions, answers, _, _ = struct.unpack_from("!6H", message)
+    if (ident != int.from_bytes(query[:2], "big") or
+            flags & 0xfa0f != 0x8000 or questions != 1 or not answers):
+        return False
+
+    def skip_name(pos):
+        while message[pos]:
+            length = message[pos]
+            if length & 0xc0 == 0xc0:
+                pointer = ((length & 0x3f) << 8) | message[pos + 1]
+                if not 12 <= pointer < pos:
+                    raise ValueError("invalid DNS compression pointer")
+                return pos + 2
+            if length > 63:
+                raise ValueError("invalid DNS label")
+            pos += length + 1
+        return pos + 1
+
+    pos = skip_name(12) + 4
+    found = False
+    for _ in range(answers):
+        pos = skip_name(pos)
+        kind, cls, _, size = struct.unpack_from("!HHIH", message, pos)
+        pos += 10
+        if pos + size > len(message):
+            return False
+        if (kind, cls) == (1, 1):
+            if size != 4 or (prefix != "*" and
+                             not socket.inet_ntoa(message[pos:pos + 4]).startswith(prefix)):
+                return False
+            found = True
+        pos += size
+    return found
+
+
+async def check_dns(reader, writer, question, prefix):
+    query = os.urandom(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + question
+    writer.write(struct.pack("!H", len(query)) + query)
+    await writer.drain()
+
+    loop = asyncio.get_running_loop()
+    family = writer.get_extra_info("socket").family
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        sock.setblocking(False)
+        await loop.sock_connect(sock, writer.get_extra_info("peername"))
+        await loop.sock_sendall(sock, query)
+        udp = await loop.sock_recv(sock, 65535)
+
+    size, = struct.unpack("!H", await reader.readexactly(2))
+    tcp = await reader.readexactly(size)
+    return dns_matches(udp, query, prefix) and dns_matches(tcp, query, prefix)
+
+
+async def http_body(reader, headers):
+    chunked = headers.get(b"transfer-encoding", b"").lower().endswith(b"chunked")
+    remaining = int(headers.get(b"content-length", b"-1"))
+    if chunked:
+        while True:
+            size = int((await reader.readline()).split(b";", 1)[0], 16)
+            if size <= 0:
+                return
+            while size:
+                chunk = await reader.readexactly(min(size, 4096))
+                size -= len(chunk)
+                yield chunk
+            if await reader.readexactly(2) != b"\r\n":
+                raise ValueError("invalid HTTP chunk")
+    else:
+        while remaining != 0:
+            if remaining < 0:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    return
+            else:
+                chunk = await reader.readexactly(min(remaining, 4096))
+                remaining -= len(chunk)
+            yield chunk
+
+
+async def check_http(reader, writer, host, port, kind, path, expected):
+    if ":" in host:
+        host = "[%s]" % host
+    writer.write(("GET %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n" %
+                  (path, host, port)).encode("utf-8"))
+    await writer.drain()
+    status = re.match(rb"HTTP/1\.[01] ([0-9]{3})[ \r\n]", await reader.readline())
+    if not status:
+        return False
+    if kind == "http":
+        return int(status[1]) == int(expected)
+    if status[1] != b"200":
+        return False
+
+    headers = {}
+    while True:
+        line = await reader.readline()
+        if line == b"\r\n":
+            break
+        if not line:
+            return False
+        key, value = line.split(b":", 1)
+        headers[key.lower()] = value.strip()
+
+    needle = expected.encode("utf-8")
+    tail = b""
+    async for chunk in http_body(reader, headers):
+        data = tail + chunk
+        if needle in data:
+            return True
+        tail = data[-(len(needle) - 1):] if len(needle) > 1 else b""
+    return False
+
 
 class PingResult:
 
@@ -93,12 +265,14 @@ class PingResult:
 class PingTarget:
 
     def __init__(self, name, address, osname, relay = None, source = None,
-                 tcp = None):
+                 tcp = None, check = None):
 
         self.name = name
         self.addr = address
         self.relay = relay
         self.source = source
+        self.tcp = tcp
+        self.check = check
         self.state = False
         self.loss = 0
         self.lossrate = 0.0
@@ -109,7 +283,7 @@ class PingTarget:
         self.ttl = 0 # last ttl
         self.result = []
         self.ping = Ping(self.addr, osname, relay = relay, source = source,
-                         tcp = tcp)
+                         tcp = tcp, check = check)
 
         return
 
@@ -119,10 +293,17 @@ class PingTarget:
             s.append(str(self.relay))
         if self.source:
             s.append(self.source)
+        if self.tcp is not None:
+            s.append("tcp=%s" % self.tcp)
+        if self.check is not None:
+            s.append("check=%s" % self.check)
         return ':'.join(s)
 
     def __eq__(self, other):
-        return str(self) == str(other)
+        if not isinstance(other, PingTarget):
+            return NotImplemented
+        return (self.name, self.addr, self.relay, self.source, self.tcp, self.check) == (
+            other.name, other.addr, other.relay, other.source, other.tcp, other.check)
 
     def send(self):
         asyncio.run(self.async_send())
@@ -199,7 +380,7 @@ SEPARATOR = Separator()
 class Ping:
 
     def __init__(self, addr, osname, timeout = 1.0,
-                 relay = None, source = None, tcp = None):
+                 relay = None, source = None, tcp = None, check = None):
 
         self.addr = addr
         self.osname = osname
@@ -207,20 +388,26 @@ class Ping:
         self.source = source
         self.timeout = timeout
         self.tcp = tcp
+        self.check = check
+        self.tcp_port, self.check_spec = parse_tcp_options(tcp, check)
 
-        self.ipversion = whichipversion(self.addr)
-        if not self.ipversion:
-            raise RuntimeError("invalid IP address '%s'" % self.addr)
+        if self.tcp_port is None:
+            self.ipversion = whichipversion(self.addr)
+            if not self.ipversion:
+                raise RuntimeError("invalid IP address '%s'" % self.addr)
 
-        self.pingcmd = pingcmd(osname, self.ipversion)
+            self.pingcmd = pingcmd(osname, self.ipversion)
+        else:
+            kind = self.check_spec[0] if self.check_spec else None
+            self.tls_context = tcp_tls_context(kind == "tls") if kind in (
+                "tls", "tls-insecure", "https") else None
 
         return
 
 
     async def async_send(self):
-        ## tcp-ping
-        if self.tcp:
-            return self.sendHPing()
+        if self.tcp_port is not None:
+            return await self.sendTcp()
 
         # Build 'ping' command arguments
         cmd = []
@@ -329,32 +516,63 @@ class Ping:
 
         return res
 
-    def sendHPing(self):
-        tcp_opts = {}
-        for opt in self.tcp.split(","):
-            tmp = opt.split(":")
-            tcp_opts[tmp[0]] = tmp[1]
+    async def sendTcp(self):
+        try:
+            rtt = await asyncio.wait_for(self.probe_tcp(), TCP_PROBE_TIMEOUT)
+        except (OSError, EOFError, ValueError, IndexError, struct.error,
+                asyncio.TimeoutError):
+            return PingResult()
+        if rtt is None:
+            return PingResult()
+        return PingResult(success = True, errcode = PING_SUCCESS, rtt = rtt, ttl = -1)
 
-        pingcmd = "hping3 -S %s -p %s -c 1" % (self.addr, tcp_opts["dstport"])
-        st, result = getstatusoutput(pingcmd)
+    async def probe_tcp(self):
+        loop = asyncio.get_running_loop()
+        addresses = await loop.getaddrinfo(self.addr, self.tcp_port, type = socket.SOCK_STREAM)
+        deadline = loop.time() + TCP_CONNECT_TIMEOUT
+        for family, socktype, proto, _, addr in addresses:
+            try:
+                sock = socket.socket(family, socktype, proto)
+            except OSError:
+                continue
+            writer = None
+            try:
+                sock.setblocking(False)
+                start = loop.time()
+                try:
+                    await asyncio.wait_for(loop.sock_connect(sock, addr), deadline - start)
+                except asyncio.TimeoutError:
+                    return None
+                except OSError:
+                    continue
+                rtt = (loop.time() - start) * 1000
+                if not self.check_spec:
+                    return rtt
 
-        res = PingResult()
-        if st != 0:
-            res.sucess = False
-            res.errcode = PING_FAILED
-            return res
+                kind, *args = self.check_spec
+                tls = {}
+                if self.tls_context is not None:
+                    server_name = args[0] if kind == "tls" and args else self.addr
+                    tls = {"ssl": self.tls_context, "server_hostname": server_name}
+                reader, writer = await asyncio.open_connection(sock = sock, **tls)
 
-        rttm = re.search(r'round-trip min/avg/max = (\d+)', result)
-        if rttm:
-            res.success = True
-            res.errcode = PING_SUCCESS
-            res.rtt = float(rttm.group(1))
-            res.ttl = -1
-        if not rttm:
-            res.sucess = False
-            res.errcode = PING_FAILED
-
-        return res
+                if kind in ("tls", "tls-insecure"):
+                    return rtt
+                if kind == "dns":
+                    passed = await check_dns(reader, writer, *args)
+                else:
+                    passed = await check_http(reader, writer, self.addr, self.tcp_port,
+                                              kind, *args)
+                return rtt if passed else None
+            finally:
+                if writer is not None:
+                    # The probe is done; do not wait for a peer's TLS shutdown.
+                    writer.transport.abort()
+                    with suppress(OSError):
+                        await writer.wait_closed()
+                else:
+                    sock.close()
+        return None
 
     def sendSnmpPing(self):
         if "community" not in self.relay:
@@ -716,14 +934,14 @@ class Deadman:
         newtargets = []
         self.targetlist = self.gettargetlist(self.configfile)
 
-        for name, addr, relay, source, tcp in self.targetlist:
+        for name, addr, relay, source, tcp, check in self.targetlist:
             osname = relay.get('os', OSNAME)
 
             if re.fullmatch(r'-+', name):
                 pt = SEPARATOR
             else:
                 pt = PingTarget(name, addr, osname,
-                                relay = relay, source = source, tcp = tcp)
+                                relay = relay, source = source, tcp = tcp, check = check)
             idx = -1
             if pt in self.targets:
                 idx = self.targets.index(pt)
@@ -735,7 +953,9 @@ class Deadman:
         self.curs.update_info(self.targets)
 
     def main(self):
+        asyncio.run(self._main())
 
+    async def _main(self):
         _thread.start_new_thread(self.curs.key_thread, tuple(self.targets))
 
         # print blank line
@@ -758,14 +978,14 @@ class Deadman:
                     continue
 
                 self.curs.print_arrow(idx)
-                target.send()
+                await target.async_send()
                 self.curs.erase_pingtarget(idx)
                 self.curs.print_pingtarget(target, idx)
-                time.sleep(PING_INTERVAL)
+                await asyncio.sleep(PING_INTERVAL)
                 self.curs.erase_arrow(idx)
 
             self.curs.print_arrow(idx)
-            time.sleep(PING_ALLTARGET_INTERVAL)
+            await asyncio.sleep(PING_ALLTARGET_INTERVAL)
             self.curs.erase_arrow(idx)
             self.curs.erase_pingtarget(idx + 1)
 
@@ -773,12 +993,9 @@ class Deadman:
         await asyncio.gather(*[x.async_send() for x in self.targets if x != SEPARATOR])
 
     def async_main(self):
+        asyncio.run(self._async_main())
 
-        #n = len(self.targets)
-        #executor = concurrent.futures.ThreadPoolExecutor(max_workers = n)
-        #loop = asyncio.get_event_loop()
-        #loop.set_default_executor(executor)
-
+    async def _async_main(self):
         _thread.start_new_thread(self.curs.key_thread, tuple(self.targets))
 
         # print blank line
@@ -807,11 +1024,11 @@ class Deadman:
                     self.curs.print_arrow(idx)
 
             start = time.time()
-            asyncio.run(self.async_ping_targets())
+            await self.async_ping_targets()
 
             elapsed = time.time() - start
             if elapsed < 1.0:
-                time.sleep(1 - elapsed)
+                await asyncio.sleep(1 - elapsed)
 
             for idx, target in enumerate(self.targets, 1):
                 if target == SEPARATOR:
@@ -825,7 +1042,7 @@ class Deadman:
             increment_global_step()
             self.curs.erase_title()
             self.curs.print_title(with_wheel = True)
-            time.sleep(PING_ALLTARGET_INTERVAL)
+            await asyncio.sleep(PING_ALLTARGET_INTERVAL)
 
 
     def refresh_window(self, signum, frame):
@@ -849,7 +1066,7 @@ class Deadman:
 
         targetlist = []
 
-        for line in configfile:
+        for lineno, line in enumerate(configfile, 1):
 
             line = re.sub(r'\t', ' ', line)
             line = re.sub(r'\s+', ' ', line)
@@ -865,9 +1082,12 @@ class Deadman:
             addr = ss.pop(0) if ss else None
             source = None
             tcp = None
+            check = None
             relay = {}
             for s in ss:
-                key, value = s.split("=")
+                if "=" not in s:
+                    raise RuntimeError("line %d (%s): expected option=value" % (lineno, name))
+                key, value = s.split("=", 1)
                 if key in ("os", "relay", "via", "community",
                            "netns", "user", "key", "method",
                            "username", "password", "verify"):
@@ -876,8 +1096,14 @@ class Deadman:
                     source = value
                 elif key == "tcp":
                     tcp = value
+                elif key == "check":
+                    check = value
 
-            targetlist.append([name, addr, relay, source, tcp])
+            try:
+                parse_tcp_options(tcp, check)
+            except RuntimeError as exc:
+                raise RuntimeError("line %d (%s): %s" % (lineno, name, exc)) from exc
+            targetlist.append([name, addr, relay, source, tcp, check])
 
         configfile.close()
 
