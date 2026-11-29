@@ -85,6 +85,11 @@ RTT measures only the TCP connection, not name resolution or the
 application check. Connecting has a 2-second limit; the entire probe
 has a 3-second limit.
 
+See `examples/azure-onprem.conf` for an example of monitoring Azure
+(Virtual WAN hub, Azure Firewall, VPN Gateway, Private DNS Resolver and
+private endpoints) from an on-premises network over site-to-site VPN.
+All addresses and names in it are fictitious; replace them with your own.
+
 
 License
 =======
