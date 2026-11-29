@@ -124,7 +124,7 @@ It covers these targets, grouped with `---`:
 | Private endpoints | Azure Monitor Private Link Scope, Azure Monitor workspace, Key Vault, Storage, Azure Arc | TLS certificate matches the service host name on 443 |
 | Negative tests | Restricted proxy port, blocked private endpoint, wrong TLS server name | Expect the TCP probe or TLS check to fail |
 
-Lessons from testing this setup, also noted in the file:
+Lessons from testing this setup:
 
 - A TCP connect alone is misleading. Azure Firewall application rules
   complete the TCP handshake even for blocked flows, so use `check=`
