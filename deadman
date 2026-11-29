@@ -28,7 +28,7 @@ from shutil import which
 
 
 TITLE_PROGNAME = "Dead Man"
-TITLE_VERSION = "[ver 22.02.10]"
+TITLE_VERSION = "[ver 26.11.29]"
 TITLE_VERTIC_LENGTH = 4
 
 hostname = socket.gethostname()
