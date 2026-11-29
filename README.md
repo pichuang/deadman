@@ -85,10 +85,43 @@ RTT measures only the TCP connection, not name resolution or the
 application check. Connecting has a 2-second limit; the entire probe
 has a 3-second limit.
 
-See `examples/azure-onprem.conf` for an example of monitoring Azure
-(Virtual WAN hub, Azure Firewall, VPN Gateway, Private DNS Resolver and
-private endpoints) from an on-premises network over site-to-site VPN.
-All addresses and names in it are fictitious; replace them with your own.
+Example: monitoring Azure from on-premises
+------------------------------------------
+
+[`examples/azure-onprem.conf`](examples/azure-onprem.conf) monitors an
+Azure environment from an on-premises network over site-to-site VPN.
+All addresses and names in it are fictitious; copy it and replace them
+with your own.
+
+    $ cp examples/azure-onprem.conf my-azure.conf
+    $ ./deadman -s 50 my-azure.conf
+
+It covers these targets, grouped with `---`:
+
+| Group | Targets | How they are checked |
+| --- | --- | --- |
+| On-premises gateway | Gateway, on-premises DNS | ICMP; DNS answers for Azure private names start with the private prefix |
+| Virtual WAN platform | Azure Firewall, VPN Gateway instances, BGP peer inside the tunnel, Private DNS Resolver inbound endpoint | ICMP; VPN Gateway `/healthprobe` returns the instance name; TCP 179 inside the tunnel; DNS answers start with the private prefix |
+| Azure VMs | Service port, WinRM over HTTPS | HTTP status code; TLS handshake on 5986 |
+| Azure Bastion | Public IP | ICMP; TLS certificate matches the Bastion host name |
+| Private endpoints | Azure Monitor Private Link Scope, Azure Monitor workspace, Key Vault, Storage, Azure Arc | TLS certificate matches the service host name on 443 |
+
+Lessons from testing this setup, also noted in the file:
+
+- A TCP connect alone is misleading. Azure Firewall application rules
+  complete the TCP handshake even for blocked flows, so use `check=`
+  for important targets.
+- Private endpoints do not answer ICMP. Use `tcp=dstport:443` with
+  `check=tls,FQDN`.
+- Use `check=dns,NAME,PREFIX` to confirm that private names resolve to
+  private addresses.
+- Probe an address inside the tunnel, such as the VPN Gateway BGP peer
+  on port 179, to confirm the tunnel works. The gateway health probe
+  only shows that the instance is healthy.
+- Do not monitor RDP (3389). On-premises IPS features may treat frequent
+  3389 connections as a port scan and temporarily block RDP to the VM.
+  Use WinRM over HTTPS (5986) or another service port.
+- Leave out paths that are blocked by design; they would stay red.
 
 
 License
