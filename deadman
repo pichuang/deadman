@@ -130,11 +130,12 @@ async def run_probe_command(cmd, timeout, *, stderr = DEVNULL, env = None):
     drain = asyncio.create_task(proc.communicate())
     try:
         out, _ = await asyncio.wait_for(asyncio.shield(drain), deadline - loop.time())
-    except (asyncio.TimeoutError, asyncio.CancelledError):
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         # Keep draining while stopping wrappers and any children holding the pipes open.
         for sig, grace in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.25)):
             if not drain.done():
-                with suppress(ProcessLookupError):
+                # macOS reports EPERM for a group whose leader already exited.
+                with suppress(ProcessLookupError, PermissionError):
                     os.killpg(proc.pid, sig)
             try:
                 await asyncio.wait_for(asyncio.shield(drain), grace)
@@ -143,7 +144,14 @@ async def run_probe_command(cmd, timeout, *, stderr = DEVNULL, env = None):
                 continue
         else:
             drain.cancel()
-            logging.warning("Probe subprocess %d did not finish cleanup after SIGKILL", proc.pid)
+            # Do not write to stderr here: it would corrupt the curses screen.
+            logging.debug("Probe subprocess %d did not finish cleanup after SIGKILL", proc.pid)
+        if (isinstance(exc, asyncio.TimeoutError) and drain.done()
+                and not drain.cancelled() and drain.exception() is None):
+            # The command may print its reply just before the deadline; keep that output.
+            out, _ = drain.result()
+            if out:
+                return out.decode("utf-8", errors = "replace")
         raise
     return out.decode("utf-8", errors = "replace")
 

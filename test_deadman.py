@@ -377,7 +377,7 @@ class PtyTests(unittest.TestCase):
 
 
 class IcmpTests(unittest.IsolatedAsyncioTestCase):
-    async def test_timeout_drains_output_and_reaps_process_that_ignores_term(self):
+    async def test_timeout_keeps_reply_and_reaps_process_that_ignores_term(self):
         target = deadman.Ping(HOST, deadman.OSNAME, timeout=0.6)
         target.pingcmd = [sys.executable, "-c",
                           "import signal, sys, time; "
@@ -405,8 +405,9 @@ class IcmpTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(asyncio, "create_subprocess_exec", side_effect=spawn):
             result = await asyncio.wait_for(target.async_send(), target.timeout + 1)
         self.assertLess(time.monotonic() - start, target.timeout + 1)
-        self.assertFalse(result.success)
-        self.assertEqual(result.errcode, deadman.PING_FAILED)
+        # A reply printed before the deadline still counts, even if the command hangs afterwards.
+        self.assertTrue(result.success)
+        self.assertEqual(result.rtt, 1.5)
         [process] = processes
         self.assertEqual(process.returncode, -signal.SIGKILL)
         with self.assertRaises(ChildProcessError):
@@ -420,7 +421,7 @@ class IcmpTests(unittest.IsolatedAsyncioTestCase):
         process = mock.Mock(pid=123, communicate=mock.AsyncMock(side_effect=stall))
         start = time.monotonic()
         with mock.patch.object(asyncio, "create_subprocess_exec", return_value=process), \
-                mock.patch.object(os, "killpg") as kill, self.assertLogs(level="WARNING"):
+                mock.patch.object(os, "killpg") as kill, self.assertLogs(level="DEBUG"):
             result = await asyncio.wait_for(target.async_send(), target.timeout + 1)
         self.assertLess(time.monotonic() - start, target.timeout + 1)
         self.assertFalse(result.success)
