@@ -38,13 +38,14 @@ def parse_config(line):
 
 
 def config_target(line):
-    [(name, addr, relay, source, tcp, check, expect)] = parse_config(line)
+    [(name, addr, relay, source, tcp, check, expect, cert, sni)] = parse_config(line)
     return deadman.PingTarget(name, addr, relay.get("os", deadman.OSNAME),
-                              relay=relay, source=source, tcp=tcp, check=check, expect=expect)
+                              relay=relay, source=source, tcp=tcp, check=check, expect=expect,
+                              cert=cert, sni=sni)
 
 
-def probe(port, via="tcp", address=HOST, param=""):
-    return config_target(f"target {address} via={via} port={port} {param}").ping
+def probe(port, via="tcp", address=HOST, options=""):
+    return config_target(f"target {address} via={via} port={port} {options}").ping
 
 
 def dns_reply(query, addresses):
@@ -74,22 +75,30 @@ class DatagramResponder(asyncio.DatagramProtocol):
 
 class ConfigTests(unittest.TestCase):
     def test_native_targets_normalize(self):
-        for line, addr, port, check in (
-            (f"{HOST} via=tcp port=1", HOST, 1, None),
-            ("web.example.invalid port=65535 via=tls", "web.example.invalid", 65535, "tls"),
-            (f"{HOST} web.example.invalid port=00443 via=tls", HOST, 443,
-             "tls,web.example.invalid"),
-            (f"{HOST} port=5986 via=tls-insecure", HOST, 5986, "tls-insecure"),
-            (f"{HOST}/health/live,204 via=http port=80", HOST, 80, "http,/health/live,204"),
-            ("[2001:db8::1]/,599 via=http port=8080", "2001:db8::1", 8080, "http,/,599"),
-            ("[2001:db8::1]/health?a=b,a=b,ready via=https port=443", "2001:db8::1", 443,
-             "https,/health?a=b,a=b,ready"),
+        for line, addr, port, check, cert, sni in (
+            (f"{HOST} via=tcp port=1", HOST, 1, None, None, None),
+            ("web.example.invalid port=65535 via=https", "web.example.invalid", 65535,
+             "https", "skip", None),
+            (f"{HOST} via=https port=00443 cert=verify web.example.invalid", HOST, 443,
+             "https", "verify", "web.example.invalid"),
+            (f"{HOST}/health/live,204 via=http port=80", HOST, 80, "http,/health/live,204", None, None),
+            ("[2001:db8::1]/,599 via=http port=8080", "2001:db8::1", 8080, "http,/,599", None, None),
+            ("[2001:db8::1]/health?a=b,a=b,ready via=https port=443 web.example.invalid",
+             "2001:db8::1", 443, "https,/health?a=b,a=b,ready", "skip", "web.example.invalid"),
+            (f"{HOST}/health,ready via=https port=443 cert=verify", HOST, 443,
+             "https,/health,ready", "verify", None),
             (f"{HOST} port=53 example.invalid,127.0. via=dns", HOST, 53,
-             "dns,example.invalid,127.0."),
+             "dns,example.invalid,127.0.", None, None),
         ):
             with self.subTest(line=line):
                 self.assertEqual(parse_config(f"target {line}"),
-                                 [["target", addr, {}, None, f"dstport:{port}", check, "ok"]])
+                                 [["target", addr, {}, None, f"dstport:{port}", check, "ok", cert, sni]])
+
+    def test_explicit_cert_skip_normalizes_to_default(self):
+        for address in (HOST, f"{HOST}/health,ready"):
+            target = f"web {address} via=https port=443 localhost"
+            with self.subTest(address=address):
+                self.assertEqual(parse_config(target), parse_config(f"{target} cert=skip"))
 
     def test_icmp_and_relay_options_are_preserved(self):
         for options, relay in (
@@ -103,13 +112,13 @@ class ConfigTests(unittest.TestCase):
         ):
             with self.subTest(options=options):
                 self.assertEqual(parse_config(f"target {HOST} {options} source={HOST} expect=fail"),
-                                 [["target", HOST, relay, HOST, None, None, "fail"]])
+                                 [["target", HOST, relay, HOST, None, None, "fail", None, None]])
 
     def test_expect_options(self):
         for option, expected in (("", "ok"), ("expect=ok", "ok"), ("expect=fail", "fail")):
             with self.subTest(option=option):
                 [target] = parse_config(f"web {HOST} {option}")
-                self.assertEqual(target[-1], expected)
+                self.assertEqual(target[6], expected)
 
         for value in ("", "FAIL", "maybe"):
             with self.subTest(value=value), self.assertRaisesRegex(
@@ -119,8 +128,9 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_options(self):
         for target, message in (
             (f"{HOST} tcp=dstport:443", r"use via=.*port="),
-            (f"{HOST} via=tls port=443 check=tls", r"use via=.*port="),
+            (f"{HOST} via=https port=443 check=tls", r"use via=.*port="),
             (f"{HOST} via=tcp", r"via=tcp requires port="),
+            (f"{HOST} via=https", r"via=https requires port="),
             (f"{HOST} via=tcp port=", r"port=.*1 to 65535"),
             (f"{HOST} via=tcp port=0", r"port=.*1 to 65535"),
             (f"{HOST} via=tcp port=65536", r"port=.*1 to 65535"),
@@ -129,21 +139,29 @@ class ConfigTests(unittest.TestCase):
             (f"{HOST} via=snmp relay=192.0.2.1 port=53", r"port=.*requires.*via="),
             (f"{HOST} via=unknown", r"unknown via=.*unknown"),
             (f"{HOST} via=unknown relay=192.0.2.1", r"unknown via=.*unknown"),
-            (f"{HOST} via=tls port=443 one two", "at most one parameter"),
-            (f"{HOST} via=tls port=443 one,two", "via=tls expects"),
+            (f"{HOST} via=tls port=443", r"use via=https.*cert=verify"),
+            (f"{HOST} via=tls-insecure port=443", r"use via=https"),
+            (f"{HOST} via=https port=443 one two", "at most one parameter"),
+            (f"{HOST}/,ready via=https port=443 one,two", "via=https expects"),
+            (f"{HOST} via=https port=443 cert=", "invalid cert value"),
+            (f"{HOST} via=https port=443 cert=maybe", "invalid cert value"),
+            (f"{HOST} via=tcp port=443 cert=verify", "cert= requires via=https"),
+            (f"{HOST}/,200 via=http port=80 cert=skip", "cert= requires via=https"),
+            (f"{HOST} via=dns port=53 example.invalid,* cert=verify", "cert= requires via=https"),
+            (f"{HOST} cert=skip", "cert= requires via=https"),
+            (f"{HOST} via=snmp relay=192.0.2.1 cert=verify", "cert= requires via=https"),
             (f"{HOST} via=dns port=53", "via=dns expects"),
             (f"{HOST} via=dns port=53 example.invalid,", "via=dns expects"),
             (f"{HOST} via=dns port=53 example..invalid,*", "via=dns requires a valid query name"),
             (f"{HOST} via=tcp port=80 extra", "does not accept a parameter"),
-            (f"{HOST} via=tls-insecure port=443 extra", "does not accept a parameter"),
             (f"{HOST}/,200 via=http port=80 extra", "does not accept a parameter"),
-            (f"{HOST}/,ready via=https port=443 extra", "does not accept a parameter"),
             (f"{HOST} extra", "does not accept a parameter"),
             (f"{HOST} via=snmp relay=192.0.2.1 extra", "does not accept a parameter"),
             (f"{HOST}/ via=tcp port=80", "paths are only allowed with via=http or via=https"),
             (f"{HOST}/health", "paths are only allowed with via=http or via=https"),
             (f"{HOST} via=http port=80", "HOST/PATH,CODE"),
             (f"{HOST}/health via=http port=80", "HOST/PATH,CODE"),
+            (f"{HOST}/health via=https port=443", "HOST/PATH,TEXT"),
             (f"{HOST}/health, via=https port=443", "HOST/PATH,TEXT"),
             (f"{HOST}/,OK via=http port=80", "valid HTTP status code"),
             (f"{HOST}/,99 via=http port=80", "valid HTTP status code"),
@@ -155,22 +173,29 @@ class ConfigTests(unittest.TestCase):
                 parse_config(f"# comment\nweb {target}")
 
     def test_native_probe_cannot_use_a_relay(self):
-        for via in ("tcp", "tls", "tls-insecure", "http", "https", "dns"):
+        for via in ("tcp", "http", "https", "dns"):
             with self.subTest(via=via), self.assertRaisesRegex(
                     RuntimeError, rf"^line 1 \(web\): via={via} cannot be used with relay="):
                 parse_config(f"web {HOST} relay=192.0.2.1 port=443 via={via}")
 
-    def test_target_identity_includes_tcp_and_check(self):
-        original = config_target(f"web {HOST} via=tls port=443")
-        self.assertEqual(original, config_target(f"web {HOST} port=00443 via=tls"))
-        self.assertNotEqual(original, config_target(f"web {HOST} via=tls port=8443"))
-        self.assertNotEqual(original, config_target(f"web {HOST} via=tls-insecure port=443"))
+    def test_target_identity_includes_https_options(self):
+        line = f"web {HOST} via=https port=443"
+        original = config_target(line)
+        verified = config_target(f"{line} cert=verify localhost")
+        self.assertEqual(original, config_target(f"web {HOST} port=00443 cert=skip via=https"))
+        self.assertNotEqual(original, config_target(f"web {HOST} via=https port=8443"))
+        self.assertNotEqual(original, config_target(f"web {HOST}/,ready via=https port=443"))
+        self.assertNotEqual(original, config_target(f"{line} cert=verify"))
+        self.assertNotEqual(original, config_target(f"{line} localhost"))
         self.assertIn("tcp=dstport:443", str(original))
-        self.assertIn("check=tls", str(original))
+        self.assertIn("check=https", str(original))
+        self.assertIn("cert=skip", str(original))
+        self.assertIn("cert=verify", str(verified))
+        self.assertIn("sni=localhost", str(verified))
 
     def test_reload_preserves_history_for_equivalent_targets(self):
         blocked = f"blocked {HOST} via=tcp port=443"
-        allowed = f"allowed {HOST}/health,200 via=http port=80"
+        allowed = f"allowed {HOST}/health,ready via=https port=443"
         config = io.StringIO(f"{blocked} expect=fail\n{allowed}\n")
         config.name = "targets"
         with mock.patch.object(deadman, "CursesCtrl"), mock.patch.multiple(
@@ -180,17 +205,20 @@ class ConfigTests(unittest.TestCase):
         negative, positive = monitor.targets
         negative.snt = 1
         negative.consume_ping_result(deadman.PingResult())
+        positive.snt = 1
+        positive.consume_ping_result(deadman.PingResult(success=True, errcode=deadman.PING_SUCCESS))
 
         monitor.addtargets(io.StringIO(f"blocked {HOST} expect=fail port=00443 via=tcp\n"
-                                       f"{allowed} expect=ok\n"))
+                                       f"{allowed} expect=ok cert=skip\n"))
         self.assertIs(monitor.targets[0], negative)
         self.assertEqual(monitor.targets[0].result, ["-"])
         self.assertIs(monitor.targets[1], positive)
 
-        monitor.addtargets(io.StringIO(f"{blocked}\n{allowed} expect=ok\n"))
+        monitor.addtargets(io.StringIO(f"{blocked}\n{allowed} expect=ok cert=verify\n"))
         self.assertIsNot(monitor.targets[0], negative)
         self.assertEqual(monitor.targets[0].result, [])
-        self.assertIs(monitor.targets[1], positive)
+        self.assertIsNot(monitor.targets[1], positive)
+        self.assertEqual(monitor.targets[1].result, [])
 
 
 class DisplayTests(unittest.TestCase):
@@ -520,7 +548,7 @@ class TcpTests(TcpServerTests):
             disconnected.set()
 
         port = await self.start_server(silent)
-        self.assert_failure(await probe(port, "tls-insecure").async_send())
+        self.assert_failure(await probe(port, "https").async_send())
         await asyncio.wait_for(disconnected.wait(), 1)
 
     async def test_http_status(self):
@@ -530,18 +558,18 @@ class TcpTests(TcpServerTests):
 
     async def test_dns_prefix(self):
         port = await self.start_dns(["127.0.0.2"], ["127.0.0.3", "127.0.1.4"])
-        self.assert_success(await probe(port, "dns", param="example.invalid,127.0.").async_send())
-        self.assert_success(await probe(port, "dns", param="example.invalid,*").async_send())
-        self.assert_failure(await probe(port, "dns", param="example.invalid,127.0.0.").async_send())
+        self.assert_success(await probe(port, "dns", options="example.invalid,127.0.").async_send())
+        self.assert_success(await probe(port, "dns", options="example.invalid,*").async_send())
+        self.assert_failure(await probe(port, "dns", options="example.invalid,127.0.0.").async_send())
         empty_port = await self.start_dns([], ["127.0.0.3"])
-        self.assert_failure(await probe(empty_port, "dns", param="example.invalid,*").async_send())
+        self.assert_failure(await probe(empty_port, "dns", options="example.invalid,*").async_send())
 
     async def test_dns_needs_both_protocols(self):
         address = ["127.0.0.2"]
         udp_only = await self.start_dns(address, None)
         tcp_only = await self.start_dns(None, address)
         results = await asyncio.gather(*(
-            probe(port, "dns", param="example.invalid,*").async_send()
+            probe(port, "dns", options="example.invalid,*").async_send()
             for port in (udp_only, tcp_only)))
         for result in results:
             self.assert_failure(result)
@@ -588,7 +616,7 @@ class TcpTests(TcpServerTests):
         http_port = await self.start_http()
         dns_port = await self.start_dns(["127.0.0.2"], ["127.0.0.3"])
         targets = (probe(http_port, "http", f"{HOST}/,200"),
-                   probe(dns_port, "dns", param="example.invalid,*"))
+                   probe(dns_port, "dns", options="example.invalid,*"))
 
         async def round_trip():
             for result in await asyncio.gather(*(target.async_send() for target in targets)):
@@ -610,19 +638,47 @@ class TlsTests(TcpServerTests):
         cert_dir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cert_dir.cleanup)
         key = os.path.join(cert_dir.name, "key.pem")
-        cert = os.path.join(cert_dir.name, "cert.pem")
+        cls.cert = os.path.join(cert_dir.name, "cert.pem")
+        config = Path(cert_dir.name) / "openssl.cnf"
+        config.write_text("[req]\ndistinguished_name = dn\nx509_extensions = extensions\n"
+                          "[dn]\n[extensions]\nsubjectAltName = DNS:localhost\n")
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-keyout", key, "-out", cert, "-days", "1",
-                        "-subj", "/CN=localhost"], capture_output=True, check=True)
+                        "-keyout", key, "-out", cls.cert, "-days", "1",
+                        "-subj", "/CN=localhost", "-config", str(config)],
+                       capture_output=True, check=True)
         cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        cls.context.load_cert_chain(cert, key)
+        cls.context.load_cert_chain(cls.cert, key)
 
-    async def test_tls_self_signed(self):
+    async def test_https_self_signed(self):
         loop = asyncio.get_running_loop()
         loop.set_debug(False)  # The server expects the untrusted-client alert.
-        port = await self.start_http(context=self.context)
-        self.assert_failure(await probe(port, "tls", param="localhost").async_send())
-        self.assert_success(await probe(port, "tls-insecure").async_send())
+        port = await self.start_http(body=b"ready", context=self.context)
+        for address in (HOST, f"{HOST}/health,ready"):
+            with self.subTest(address=address):
+                self.assert_success(await probe(port, "https", address).async_send())
+                self.assert_failure(await probe(port, "https", address,
+                                                "cert=verify localhost").async_send())
+
+    async def test_https_sends_sni_with_cert_skip(self):
+        names = []
+        self.context.sni_callback = lambda sock, name, ctx: names.append(name)
+        self.addCleanup(setattr, self.context, "sni_callback", None)
+        port = await self.start_http(body=b"ready", context=self.context)
+        for address in (HOST, f"{HOST}/health,ready"):
+            self.assert_success(await probe(port, "https", address, "localhost").async_send())
+        self.assertEqual(names, ["localhost", "localhost"])
+
+    async def test_https_verified_get_checks_name(self):
+        asyncio.get_running_loop().set_debug(False)
+        port = await self.start_http(body=b"ready", context=self.context)
+        trusted = ssl.create_default_context(cafile=self.cert)
+        deadman.tcp_tls_context.cache_clear()
+        self.addCleanup(deadman.tcp_tls_context.cache_clear)
+        with mock.patch.object(ssl, "create_default_context", return_value=trusted):
+            address = f"{HOST}/health,ready"
+            self.assert_success(await probe(port, "https", address,
+                                            "cert=verify localhost").async_send())
+            self.assert_failure(await probe(port, "https", address, "cert=verify").async_send())
 
     async def test_https_body(self):
         port = await self.start_http(body=b"status: a=b,ready", context=self.context)

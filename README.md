@@ -66,18 +66,17 @@ ICMP when neither option is present. Use an IPv4 or IPv6 address or a
 hostname; hostnames are resolved for each probe. TCP probes do not
 require `hping3` or root, and the ADDRESS column shows only `host:port`.
 
-    web      web.example.com       via=tls port=443
-    status   192.0.2.10/health,200 via=http port=8080
-    dns      192.0.2.53            via=dns port=53 example.com,192.0.2.
+    web      web.example.com         via=https port=443 cert=verify
+    status   192.0.2.10/health,200    via=http port=8080
+    health   192.0.2.10/health,ready  via=https port=443 cert=verify web.example.com
+    dns      192.0.2.53              via=dns port=53 example.com,192.0.2.
 
 | Type | Syntax | Success condition |
 | --- | --- | --- |
 | ICMP | `TARGET HOST` | ICMP echo reply. |
 | TCP | `TARGET HOST via=tcp port=N` | TCP connection succeeds. |
-| TLS | `TARGET HOST via=tls port=N [SNI]` | TLS handshake with a trusted certificate matching the target address or the specified SNI name. |
-| TLS (insecure) | `TARGET HOST via=tls-insecure port=N` | TLS handshake without certificate verification. |
 | HTTP | `TARGET HOST/PATH,CODE via=http port=N` | HTTP GET returns exactly `CODE` (100–599). |
-| HTTPS | `TARGET HOST/PATH,TEXT via=https port=N` | HTTPS GET without certificate verification returns 200 and the response body contains `TEXT`. |
+| HTTPS | `TARGET HOST via=https port=N [cert=verify] [SNI]`<br>`TARGET HOST/PATH,TEXT via=https port=N [cert=verify] [SNI]` | Without a path, the TLS handshake succeeds. With a path, HTTPS GET returns 200 and the body contains `TEXT`. `cert=verify` also requires a trusted certificate matching `SNI` or, if omitted, `HOST`. |
 | DNS | `TARGET HOST via=dns port=N NAME,PREFIX` | Both UDP and TCP return A records for `NAME`, and every address starts with `PREFIX`. Use `*` to accept any nonempty answer. |
 
 For HTTP and HTTPS, the path starts at the first `/` and the expected
@@ -86,9 +85,11 @@ an IPv6 host, for example `[2001:db8::1]/health,200`. Only HTTP and
 HTTPS addresses may include a path.
 
 After the address, options and the single positional parameter (if
-applicable) can appear in any order. Only TLS accepts an optional SNI
-parameter, and DNS requires the `NAME,PREFIX` parameter. Native TCP
-probes cannot be combined with `relay=`.
+applicable) can appear in any order. HTTPS skips certificate verification
+by default (`cert=skip`) and uses the optional `SNI` name even when
+verification is off. Only HTTPS accepts `cert=` or an SNI name; DNS
+requires the `NAME,PREFIX` parameter. Native TCP probes cannot be
+combined with `relay=`.
 
 RTT measures only the TCP connection, not name resolution or the
 application check. Connecting has a 2-second limit; the entire probe
@@ -104,7 +105,7 @@ as loss. A green result confirms the probe failed, not why it failed.
 
     neg-proxy-tcp8866  10.0.16.4  via=tcp port=8866 expect=fail
     neg-endpoint-icmp  10.0.3.8   expect=fail
-    neg-sni-tcp443     10.0.2.53  via=tls port=443 wrong.contoso.example expect=fail
+    neg-sni-tcp443     10.0.2.53  via=https port=443 cert=verify wrong.contoso.example expect=fail
 
 Negative targets have `!` before their displayed address and show `0`
 for RTT on screen and in logs, with `-` for an expected failure in the
@@ -137,8 +138,9 @@ Lessons from testing this setup:
 
 - A TCP connect alone is misleading. Azure Firewall application rules
   complete the TCP handshake even for blocked flows, so use an
-  application-layer probe such as `via=tls` for important targets.
-- Private endpoints do not answer ICMP. Use `via=tls port=443 FQDN`.
+  application-layer probe such as `via=https port=443 cert=verify` for
+  important targets.
+- Private endpoints do not answer ICMP. Use `via=https port=443 cert=verify FQDN`.
 - Use `via=dns port=53 NAME,PREFIX` to confirm that private names
   resolve to private addresses.
 - Probe an address inside the tunnel, such as the VPN Gateway BGP peer
