@@ -31,6 +31,10 @@ To change the targets, modify or create a config file.
 probe them one at a time. `-a` and `--async-mode` are still accepted for
 compatibility but have no effect.
 
+ICMP and SNMP relay commands and RouterOS requests have a one-second
+deadline by default. Timeouts count as probe failures; timed-out
+subprocesses get a short cleanup window.
+
 Each line in the config file indicates a target host. Ping options,
 specifying source addresses and using netns, etc, are noted on the
 deadman.conf. For example, ping via a remote host through ssh is
@@ -53,6 +57,7 @@ outside the visible range are still probed and logged. Press `r` to
 reset the displayed probe history.
 
 The `-s` option sets the RTT scale for the history bars (default: 10 ms).
+Average RTT uses only successful samples and is zero if there are none.
 
 You can send deadman a SIGHUP to have it reload its configuration file.
 When this happens, existing entries will not lose their history.
@@ -63,7 +68,8 @@ TCP targets
 Each target uses one line, starting with its name and address. For native
 TCP probes, specify `via=TYPE` and `port=N` (1–65535). The default is
 ICMP when neither option is present. Use an IPv4 or IPv6 address or a
-hostname; hostnames are resolved for each probe. TCP probes do not
+hostname; hostnames are resolved for each probe, while literal IP
+addresses skip name resolution. TCP probes do not
 require `hping3` or root, and the ADDRESS column shows only `host:port`.
 
     web      web.example.com         via=https port=443 cert=verify

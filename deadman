@@ -18,12 +18,14 @@ import datetime
 import signal
 import argparse
 import asyncio
+import ipaddress
+import logging
 import ssl
 import struct
 import threading
 from contextlib import nullcontext, suppress
 from functools import lru_cache
-from subprocess import DEVNULL, PIPE, getoutput
+from subprocess import DEVNULL, PIPE, STDOUT, getoutput
 from shutil import which
 
 
@@ -114,9 +116,36 @@ def clamp_scroll(offset, total_rows, visible_rows):
 def log_pingtarget(name, sample):
     if not LOGDIR:
         return
-    os.makedirs(LOGDIR, exist_ok = True)
     with open(LOGDIR + "/" + name, "a") as logfile:
         logfile.write("%s %s %s %s\n" % (datetime.datetime.now(), *sample))
+
+
+async def run_probe_command(cmd, timeout, *, stderr = DEVNULL, env = None):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    proc = await asyncio.wait_for(
+        asyncio.create_subprocess_exec(*cmd, stdout = PIPE, stderr = stderr,
+                                       env = env, start_new_session = True),
+        timeout)
+    drain = asyncio.create_task(proc.communicate())
+    try:
+        out, _ = await asyncio.wait_for(asyncio.shield(drain), deadline - loop.time())
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        # Keep draining while stopping wrappers and any children holding the pipes open.
+        for sig, grace in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.25)):
+            if not drain.done():
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, sig)
+            try:
+                await asyncio.wait_for(asyncio.shield(drain), grace)
+                break
+            except asyncio.TimeoutError:
+                continue
+        else:
+            drain.cancel()
+            logging.warning("Probe subprocess %d did not finish cleanup after SIGKILL", proc.pid)
+        raise
+    return out.decode("utf-8", errors = "replace")
 
 
 def parse_tcp_options(tcp, check):
@@ -358,6 +387,9 @@ class PingTarget:
 
     async def async_send(self, lock = None):
         res = await self.ping.async_send()
+        return self.record_ping_result(res, lock)
+
+    def record_ping_result(self, res, lock = None):
         with lock if lock is not None else nullcontext():
             self.snt += 1
             self.consume_ping_result(res)
@@ -373,13 +405,14 @@ class PingTarget:
             self.state = True
             self.rtt = res.rtt
             self.tot += res.rtt
-            self.avg = (self.tot) / self.snt
             self.ttl = res.ttl
         else:
             # Ping Failed
             self.loss += 1
             self.state = False
 
+        successes = self.snt - self.loss
+        self.avg = self.tot / successes if successes else 0
         self.lossrate = float(self.loss) / float(self.snt) * 100.0
         self.result.insert(0, self.get_result_char(res))
 
@@ -470,7 +503,11 @@ class Ping:
 
         if self.expect == "fail":
             # Resolve during the probe so a lookup failure counts as a result.
-            ipversion = await asyncio.to_thread(whichipversion, self.addr)
+            try:
+                ipversion = await asyncio.wait_for(
+                    asyncio.to_thread(whichipversion, self.addr), self.timeout)
+            except asyncio.TimeoutError:
+                return PingResult()
             if not ipversion:
                 return PingResult()
             ping_command = pingcmd(self.osname, ipversion)
@@ -484,7 +521,7 @@ class Ping:
         if self.relay and "via" in self.relay:
             if self.relay["via"] == "snmp":
                 ## SNMP
-                return self.sendSnmpPing()
+                return await self.sendSnmpPing()
 
             if self.relay["via"] == "netns":
                 ## ping via Network Namespace
@@ -496,7 +533,7 @@ class Ping:
 
             if self.relay["via"] == "routeros_api":
                 ## ping via RouterOS REST API
-                return self.sendRouterOSPing()
+                return await self.sendRouterOSPing()
 
         elif self.relay:
             ## SSH
@@ -532,23 +569,10 @@ class Ping:
 
         env = dict(os.environ)
         env["LC_ALL"] = "C"
-        proc = await asyncio.create_subprocess_exec(*cmd,
-                                                    stderr = DEVNULL,
-                                                    stdout = PIPE,
-                                                    env = env)
-
         try:
-            await asyncio.wait_for(proc.wait(), timeout = self.timeout)
-        except asyncio.TimeoutError:
-            pass
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-
-        (out, err) = await proc.communicate()
-        result = out.decode("utf-8")
+            result = await run_probe_command(cmd, self.timeout, env = env)
+        except (OSError, asyncio.TimeoutError):
+            return PingResult()
 
         rttm = re.search(r'time=(\d+\.\d+)', result)
         if not rttm:
@@ -596,7 +620,20 @@ class Ping:
 
     async def probe_tcp(self):
         loop = asyncio.get_running_loop()
-        addresses = await loop.getaddrinfo(self.addr, self.tcp_port, type = socket.SOCK_STREAM)
+        try:
+            ip = ipaddress.ip_address(self.addr)
+        except ValueError:
+            addresses = await loop.getaddrinfo(self.addr, self.tcp_port, type = socket.SOCK_STREAM)
+        else:
+            if ip.version == 4:
+                family, addr = socket.AF_INET, (str(ip), self.tcp_port)
+            else:
+                host, _, scope = str(ip).partition("%")
+                scope_id = 0
+                if scope:
+                    scope_id = int(scope) if scope.isdecimal() else socket.if_nametoindex(scope)
+                family, addr = socket.AF_INET6, (host, self.tcp_port, 0, scope_id)
+            addresses = [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", addr)]
         deadline = loop.time() + TCP_CONNECT_TIMEOUT
         for family, socktype, proto, _, addr in addresses:
             try:
@@ -641,22 +678,19 @@ class Ping:
                     sock.close()
         return None
 
-    def sendSnmpPing(self):
+    async def sendSnmpPing(self):
         if "community" not in self.relay:
             raise RuntimeError("'community' is not specified for %s" %
                                self.addr)
-        community = self.relay["community"]
-        community = community.replace("\\", "\\\\")
-        community = community.replace("'", "\\'")
-        snmpcmd = "snmpping -Cc1 -v 2c -c \'%s\' " % community
         if "relay" not in self.relay:
             raise RuntimeError("'relay' is not specified for %s" % self.addr)
 
-        snmpcmd += " %s " % self.relay["relay"]
-
-        pingcmd = snmpcmd + " %s" % self.addr
-
-        result = getoutput(pingcmd)
+        cmd = ["snmpping", "-Cc1", "-v", "2c", "-c", self.relay["community"],
+               self.relay["relay"], self.addr]
+        try:
+            result = await run_probe_command(cmd, self.timeout, stderr = STDOUT)
+        except (OSError, asyncio.TimeoutError):
+            return PingResult()
 
         rttm = re.search(r'rtt min/avg/max/stddev = (\d+)', result)
 
@@ -674,7 +708,16 @@ class Ping:
 
         return res
 
-    def sendRouterOSPing(self):
+    async def sendRouterOSPing(self):
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(self._routeros_ping), self.timeout)
+        except asyncio.TimeoutError:
+            return PingResult()
+        except Exception as exc:
+            logging.warning("RouterOS probe for %s failed (%s)", self.addr, type(exc).__name__)
+            return PingResult()
+
+    def _routeros_ping(self):
         res = PingResult()
 
         try:
@@ -712,15 +755,9 @@ class Ping:
                 "count": 1
         }
 
-        try:
-            resp = requests.post(url, auth=(username, password), json=payload, verify=verify)
-            resp.raise_for_status()
-        except Exception as e:
-            res.success = False
-            res.errcode = PING_FAILED
-
-            return res
-
+        resp = requests.post(url, auth=(username, password), json=payload, verify=verify,
+                             timeout=(self.timeout, self.timeout))
+        resp.raise_for_status()
         ping_details = resp.json()
 
         if int(ping_details[0]["packet-loss"]) > 0:
@@ -984,6 +1021,13 @@ class Deadman:
             self.stop_keys.set()
             keys.join()
 
+    async def probe_target(self, target):
+        try:
+            return await target.async_send(self.screen_lock)
+        except Exception as exc:
+            logging.warning("Probe for %s failed (%s)", target.name, type(exc).__name__)
+            return target.record_ping_result(PingResult(), self.screen_lock)
+
     async def main(self):
         while True:
             with self.screen_lock:
@@ -996,7 +1040,7 @@ class Deadman:
                         break
                     self.active = target
                     self.redraw()
-                sample = await target.async_send(self.screen_lock)
+                sample = await self.probe_target(target)
                 log_pingtarget(target.name, sample)
                 self.redraw()
                 await asyncio.sleep(PING_INTERVAL)
@@ -1008,8 +1052,7 @@ class Deadman:
     async def async_ping_targets(self):
         with self.screen_lock:
             targets = [target for target in self.targets if target is not SEPARATOR]
-        samples = await asyncio.gather(*(target.async_send(self.screen_lock)
-                                         for target in targets))
+        samples = await asyncio.gather(*(self.probe_target(target) for target in targets))
         for target, sample in zip(targets, samples):
             log_pingtarget(target.name, sample)
 
@@ -1243,6 +1286,8 @@ if __name__ == '__main__':
     RTT_SCALE = args.scale
     BLINK_ARROW = args.blink_arrow
     LOGDIR = args.logdir
+    if LOGDIR:
+        os.makedirs(LOGDIR, exist_ok = True)
 
     try:
         curses.wrapper(main, args.configfile, args.async_mode)

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from unittest import mock
@@ -332,6 +333,7 @@ class PtyTests(unittest.TestCase):
                 self.assertIn(b"[1-10/40]", initial)
                 self.assertNotIn(b"SCROLL-IN", initial)
                 self.assertNotIn(b"END-ROW", initial)
+                self.assertTrue(logdir.is_dir())
                 with listener.accept()[0]:
                     start = time.monotonic()
                     os.write(fd, b"\x1bOB")  # Down in xterm application keypad mode.
@@ -375,9 +377,58 @@ class PtyTests(unittest.TestCase):
 
 
 class IcmpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_drains_output_and_reaps_process_that_ignores_term(self):
+        target = deadman.Ping(HOST, deadman.OSNAME, timeout=0.6)
+        target.pingcmd = [sys.executable, "-c",
+                          "import signal, sys, time; "
+                          "sys.stdout.buffer.write(b'x' * 262144 + b'\\nttl=64 time=1.5 ms\\n'); "
+                          "sys.stdout.flush(); "
+                          "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                          "time.sleep(30)"]
+        create = asyncio.create_subprocess_exec
+        processes = []
+
+        async def spawn(*args, **kwargs):
+            process = await create(*args, **kwargs)
+            processes.append(process)
+
+            async def cleanup():
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                    await asyncio.wait_for(process.communicate(), 1)
+
+            self.addAsyncCleanup(cleanup)
+            return process
+
+        start = time.monotonic()
+        with mock.patch.object(asyncio, "create_subprocess_exec", side_effect=spawn):
+            result = await asyncio.wait_for(target.async_send(), target.timeout + 1)
+        self.assertLess(time.monotonic() - start, target.timeout + 1)
+        self.assertFalse(result.success)
+        self.assertEqual(result.errcode, deadman.PING_FAILED)
+        [process] = processes
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(process.pid, os.WNOHANG)
+
+    async def test_post_kill_cleanup_has_a_deadline(self):
+        async def stall():
+            await asyncio.Future()
+
+        target = deadman.Ping(HOST, deadman.OSNAME, timeout=0.05)
+        process = mock.Mock(pid=123, communicate=mock.AsyncMock(side_effect=stall))
+        start = time.monotonic()
+        with mock.patch.object(asyncio, "create_subprocess_exec", return_value=process), \
+                mock.patch.object(os, "killpg") as kill, self.assertLogs(level="WARNING"):
+            result = await asyncio.wait_for(target.async_send(), target.timeout + 1)
+        self.assertLess(time.monotonic() - start, target.timeout + 1)
+        self.assertFalse(result.success)
+        self.assertEqual(kill.call_args_list, [mock.call(process.pid, signal.SIGTERM),
+                                               mock.call(process.pid, signal.SIGKILL)])
+
     async def test_expect_fail_counts_resolution_failure_but_not_icmp_reply(self):
         process = mock.Mock()
-        process.wait = mock.AsyncMock()
         process.communicate = mock.AsyncMock(return_value=(b"ttl=64 time=1.5 ms", b""))
         with mock.patch.object(socket, "getaddrinfo", side_effect=[
                 socket.gaierror(socket.EAI_NONAME, "test DNS failure"),
@@ -398,11 +449,107 @@ class IcmpTests(unittest.IsolatedAsyncioTestCase):
             spawn.assert_awaited_once()
 
 
+class RelayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_snmp_relay_has_a_deadline(self):
+        target = config_target(f"relay {HOST} via=snmp relay={HOST} community=test").ping
+        target.timeout = 0.1
+        create = asyncio.create_subprocess_exec
+
+        async def stall(*args, **kwargs):
+            return await create(sys.executable, "-c", "import time; time.sleep(30)", **kwargs)
+
+        start = time.monotonic()
+        with mock.patch.object(asyncio, "create_subprocess_exec", side_effect=stall) as spawn:
+            result = await asyncio.wait_for(target.async_send(), target.timeout + 1)
+        self.assertLess(time.monotonic() - start, target.timeout + 1)
+        self.assertFalse(result.success)
+        self.assertEqual(result.errcode, deadman.PING_FAILED)
+        self.assertEqual(spawn.call_args.args,
+                         ("snmpping", "-Cc1", "-v", "2c", "-c", "test", HOST, HOST))
+
+    def routeros_probe(self):
+        target = config_target(
+            f"relay {HOST} via=routeros_api relay={HOST} username=test password=test").ping
+        target.timeout = 0.1
+        return target
+
+    async def test_routeros_relay_has_request_and_probe_deadlines(self):
+        target = self.routeros_probe()
+        released = threading.Event()
+        response = mock.Mock()
+        response.json.return_value = [{"packet-loss": "0", "min-rtt": "1ms500us", "ttl": "64"}]
+
+        def stall(*args, **kwargs):
+            released.wait(2)
+            return response
+
+        requests = mock.Mock()
+        requests.post.side_effect = stall
+        with mock.patch.dict(sys.modules, requests=requests, urllib3=mock.Mock()):
+            start = time.monotonic()
+            try:
+                result = await target.async_send()
+            finally:
+                released.set()
+            self.assertLess(time.monotonic() - start, target.timeout + 1)
+            self.assertFalse(result.success)
+            self.assertEqual(result.errcode, deadman.PING_FAILED)
+            requests.post.assert_called_once()
+            self.assertEqual(requests.post.call_args.kwargs["timeout"],
+                             (target.timeout, target.timeout))
+
+    async def test_routeros_invalid_response_counts_as_failure(self):
+        requests = mock.Mock()
+        requests.post.return_value.json.side_effect = ValueError("invalid JSON")
+        with mock.patch.dict(sys.modules, requests=requests, urllib3=mock.Mock()), \
+                self.assertLogs(level="WARNING"):
+            result = await self.routeros_probe().async_send()
+        self.assertFalse(result.success)
+        self.assertEqual(result.errcode, deadman.PING_FAILED)
+
+    async def test_routeros_without_requests_counts_as_failure(self):
+        with mock.patch.dict(sys.modules, requests=None):
+            result = await self.routeros_probe().async_send()
+        self.assertFalse(result.success)
+        self.assertEqual(result.errcode, deadman.PING_FAILED)
+
+
+class ProbeRoundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_target_exception_does_not_interrupt_the_round(self):
+        failing = config_target(f"failing {HOST} via=tcp port=443")
+        passing = config_target(f"passing {HOST} via=tcp port=443")
+        success = deadman.PingResult(success=True, errcode=deadman.PING_SUCCESS, rtt=10)
+        monitor = deadman.Deadman.__new__(deadman.Deadman)
+        monitor.targets = [failing, deadman.SEPARATOR, passing]
+        monitor.screen_lock = threading.RLock()
+        with mock.patch.object(failing, "async_send", side_effect=RuntimeError), \
+                mock.patch.object(passing.ping, "async_send", return_value=success), \
+                mock.patch.object(deadman, "log_pingtarget") as log, \
+                self.assertLogs(level="WARNING") as messages:
+            await monitor.async_ping_targets()
+        self.assertIn("failing", messages.output[0])
+        self.assertEqual(failing.result, ["X"])
+        self.assertEqual(failing.loss, 1)
+        self.assertTrue(passing.state)
+        self.assertEqual(log.call_args_list, [mock.call("failing", (0, 0, 1)),
+                                              mock.call("passing", (10, 10, 1))])
+
+    async def test_average_uses_only_successful_samples(self):
+        target = config_target(f"target {HOST} via=tcp port=443")
+        results = [deadman.PingResult(),
+                   deadman.PingResult(success=True, errcode=deadman.PING_SUCCESS, rtt=10),
+                   deadman.PingResult(success=True, errcode=deadman.PING_SUCCESS, rtt=30)]
+        with mock.patch.object(target.ping, "async_send", side_effect=results):
+            self.assertEqual(await target.async_send(), (0, 0, 1))
+            self.assertEqual(await target.async_send(), (10, 10, 2))
+            self.assertEqual(await target.async_send(), (30, 20, 3))
+
+
 class TcpServerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.clients = set()
 
-    async def start_server(self, handler, context=None):
+    async def start_server(self, handler, context=None, address=HOST):
         async def serve(reader, writer):
             task = asyncio.current_task()
             self.clients.add(task)
@@ -418,7 +565,7 @@ class TcpServerTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     self.clients.remove(task)
 
-        server = await asyncio.start_server(serve, HOST, 0, ssl=context)
+        server = await asyncio.start_server(serve, address, 0, ssl=context)
 
         async def cleanup():
             server.close()
@@ -574,15 +721,27 @@ class TcpTests(TcpServerTests):
         for result in results:
             self.assert_failure(result)
 
+    async def test_literal_ips_skip_name_resolution(self):
+        loop = asyncio.get_running_loop()
+        for address, config_address in ((HOST, HOST), ("::1", "[::1]")):
+            with self.subTest(address=address):
+                if address == "::1" and not socket.has_ipv6:
+                    self.skipTest("IPv6 is unavailable")
+                port = await self.start_server(lambda reader, writer: reader.read(), address=address)
+                with mock.patch.object(loop, "getaddrinfo", wraps=loop.getaddrinfo) as resolver:
+                    self.assert_success(await probe(port, address=config_address).async_send())
+                    resolver.assert_not_awaited()
+
     async def test_localhost_is_resolved_for_each_probe(self):
         port = await self.start_http()
-        original = socket.getaddrinfo
+        loop = asyncio.get_running_loop()
+        original = loop.getaddrinfo
 
-        def resolve(host, *args, **kwargs):
+        async def resolve(host, *args, **kwargs):
             self.assertEqual(host, "localhost")
-            return original(HOST, *args, **kwargs)
+            return await original(HOST, *args, **kwargs)
 
-        with mock.patch("socket.getaddrinfo", side_effect=resolve) as resolver:
+        with mock.patch.object(loop, "getaddrinfo", side_effect=resolve) as resolver:
             target = probe(port, address="localhost")
             resolver.assert_not_called()
             self.assert_success(await target.async_send())
