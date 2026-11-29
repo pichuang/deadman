@@ -124,32 +124,37 @@ def parse_tcp_options(tcp, check):
     if tcp is not None:
         match = re.fullmatch(r"dstport:0*([0-9]{1,5})", tcp)
         if not match or not 1 <= int(match[1]) <= 65535:
-            raise RuntimeError("tcp requires dstport:N with a port from 1 to 65535")
+            raise RuntimeError("port= must be an integer from 1 to 65535")
         port = int(match[1])
 
     if check is None:
         return port, ()
     if port is None:
-        raise RuntimeError("check requires tcp=dstport:N")
+        raise RuntimeError("via=%s requires port=" % check.partition(",")[0])
 
-    spec = tuple(check.split(","))
+    spec = tuple(check.split(",", 2 if check.startswith(("http,", "https,")) else -1))
     kind, *args = spec
-    counts = {"tls": (0, 1), "tls-insecure": (0,), "http": (2,),
-              "https": (2,), "dns": (2,)}
-    if kind not in counts:
-        raise RuntimeError("unknown check %r" % kind)
-    if len(args) not in counts[kind] or not all(args):
-        raise RuntimeError("check %s expects %s non-empty argument(s)" %
-                           (kind, " or ".join(map(str, counts[kind]))))
+    checks = {
+        "tls": ((0, 1), "at most one SNI name"),
+        "tls-insecure": ((0,), "no parameters"),
+        "http": ((2,), "a HOST/PATH,CODE address"),
+        "https": ((2,), "a HOST/PATH,TEXT address"),
+        "dns": ((2,), "a NAME,PREFIX parameter"),
+    }
+    if kind not in checks:
+        raise RuntimeError("unknown via=%r" % kind)
+    counts, form = checks[kind]
+    if len(args) not in counts or not all(args):
+        raise RuntimeError("via=%s expects %s" % (kind, form))
     if kind == "http" and not re.fullmatch(r"[1-5][0-9]{2}", args[1]):
-        raise RuntimeError("check http requires a valid HTTP status code")
+        raise RuntimeError("via=http requires a valid HTTP status code (100 to 599)")
     if kind in ("http", "https") and not args[0].startswith("/"):
-        raise RuntimeError("check %s requires a path starting with /" % kind)
+        raise RuntimeError("via=%s requires a path starting with /" % kind)
     if kind == "dns":
         try:
             return port, (kind, dns_question(args[0]), args[1])
         except ValueError as exc:
-            raise RuntimeError("check dns requires a valid query name") from exc
+            raise RuntimeError("via=dns requires a valid query name") from exc
     return port, spec
 
 
@@ -1047,32 +1052,76 @@ class Deadman:
             source = None
             tcp = None
             check = None
+            port = None
+            param = None
             expect = "ok"
             relay = {}
-            for s in ss:
-                if "=" not in s:
-                    raise RuntimeError("line %d (%s): expected option=value" % (lineno, name))
-                key, value = s.split("=", 1)
-                if key in ("os", "relay", "via", "community",
-                           "netns", "user", "key", "method",
-                           "username", "password", "verify"):
-                    relay[key] = value
-                elif key == "source":
-                    source = value
-                elif key == "tcp":
-                    tcp = value
-                elif key == "check":
-                    check = value
-                elif key == "expect":
-                    if value not in ("ok", "fail"):
-                        raise RuntimeError("line %d (%s): invalid expect value %r; use ok or fail"
-                                           % (lineno, name, value))
-                    expect = value
-
             try:
-                parse_tcp_options(tcp, check)
+                for s in ss:
+                    key, equals, value = s.partition("=")
+                    if not equals:
+                        if param is not None:
+                            raise RuntimeError("expected at most one parameter")
+                        param = s
+                    elif key in ("os", "relay", "via", "community",
+                                 "netns", "user", "key", "method",
+                                 "username", "password", "verify"):
+                        relay[key] = value
+                    elif key == "source":
+                        source = value
+                    elif key in ("tcp", "check"):
+                        example = "via=tcp port=179" if key == "tcp" else "via=tls port=443"
+                        raise RuntimeError(
+                            "%s= is no longer supported; use via=TYPE port=N (e.g. %s)"
+                            % (key, example))
+                    elif key == "port":
+                        port = value
+                    elif key == "expect":
+                        if value not in ("ok", "fail"):
+                            raise RuntimeError("invalid expect value %r; use ok or fail" % value)
+                        expect = value
+
+                via = relay.get("via")
+                if via in ("tcp", "tls", "tls-insecure", "http", "https", "dns"):
+                    if "relay" in relay:
+                        raise RuntimeError("via=%s cannot be used with relay=" % via)
+                    if port is None:
+                        raise RuntimeError("via=%s requires port=" % via)
+                    del relay["via"]
+                    tcp = "dstport:%s" % port
+                else:
+                    if via is not None:
+                        if via not in ("snmp", "netns", "vrf", "routeros_api"):
+                            raise RuntimeError("unknown via=%r" % via)
+                        if "relay" not in relay:
+                            raise RuntimeError("via=%s requires relay=" % via)
+                    if port is not None:
+                        raise RuntimeError("port= requires a native TCP via= type (e.g. via=tcp)")
+
+                if param is not None and via not in ("tls", "dns"):
+                    kind = "via=%s" % via if via is not None else "ICMP"
+                    raise RuntimeError("%s does not accept a parameter" % kind)
+                if via in ("http", "https"):
+                    addr, slash, path_and_result = addr.partition("/")
+                    path, comma, result = path_and_result.partition(",")
+                    if not addr or not slash or not comma or not result:
+                        suffix = "CODE" if via == "http" else "TEXT"
+                        raise RuntimeError("via=%s requires a HOST/PATH,%s address" % (via, suffix))
+                    check = "%s,/%s,%s" % (via, path, result)
+                elif addr and "/" in addr:
+                    raise RuntimeError("paths are only allowed with via=http or via=https")
+                elif via in ("tls", "tls-insecure", "dns"):
+                    check = via if param is None else "%s,%s" % (via, param)
+
+                if tcp is not None and addr.startswith("[") and addr.endswith("]"):
+                    addr = addr[1:-1]
+                    if not addr:
+                        raise RuntimeError("via=%s requires a host address" % via)
+                tcp_port, _ = parse_tcp_options(tcp, check)
             except RuntimeError as exc:
                 raise RuntimeError("line %d (%s): %s" % (lineno, name, exc)) from exc
+            if tcp_port is not None:
+                tcp = "dstport:%d" % tcp_port
             targetlist.append([name, addr, relay, source, tcp, check, expect])
 
         return targetlist

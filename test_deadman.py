@@ -37,8 +37,14 @@ def parse_config(line):
         return deadman.Deadman.gettargetlist(config)
 
 
-def probe(port, check=None, host=HOST):
-    return deadman.Ping(host, deadman.OSNAME, tcp=f"dstport:{port}", check=check)
+def config_target(line):
+    [(name, addr, relay, source, tcp, check, expect)] = parse_config(line)
+    return deadman.PingTarget(name, addr, relay.get("os", deadman.OSNAME),
+                              relay=relay, source=source, tcp=tcp, check=check, expect=expect)
+
+
+def probe(port, via="tcp", address=HOST, param=""):
+    return config_target(f"target {address} via={via} port={port} {param}").ping
 
 
 def dns_reply(query, addresses):
@@ -67,9 +73,37 @@ class DatagramResponder(asyncio.DatagramProtocol):
 
 
 class ConfigTests(unittest.TestCase):
-    def test_equals_in_value(self):
-        [target] = parse_config("web 127.0.0.1 tcp=dstport:443 check=https,/?a=b,a=b")
-        self.assertEqual(target[-2], "https,/?a=b,a=b")
+    def test_native_targets_normalize(self):
+        for line, addr, port, check in (
+            (f"{HOST} via=tcp port=1", HOST, 1, None),
+            ("web.example.invalid port=65535 via=tls", "web.example.invalid", 65535, "tls"),
+            (f"{HOST} web.example.invalid port=00443 via=tls", HOST, 443,
+             "tls,web.example.invalid"),
+            (f"{HOST} port=5986 via=tls-insecure", HOST, 5986, "tls-insecure"),
+            (f"{HOST}/health/live,204 via=http port=80", HOST, 80, "http,/health/live,204"),
+            ("[2001:db8::1]/,599 via=http port=8080", "2001:db8::1", 8080, "http,/,599"),
+            ("[2001:db8::1]/health?a=b,a=b,ready via=https port=443", "2001:db8::1", 443,
+             "https,/health?a=b,a=b,ready"),
+            (f"{HOST} port=53 example.invalid,127.0. via=dns", HOST, 53,
+             "dns,example.invalid,127.0."),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(parse_config(f"target {line}"),
+                                 [["target", addr, {}, None, f"dstport:{port}", check, "ok"]])
+
+    def test_icmp_and_relay_options_are_preserved(self):
+        for options, relay in (
+            ("", {}),
+            ("relay=192.0.2.1 user=probe", {"relay": "192.0.2.1", "user": "probe"}),
+            ("via=snmp relay=192.0.2.1 community=a=b",
+             {"via": "snmp", "relay": "192.0.2.1", "community": "a=b"}),
+            ("via=netns relay=example", {"via": "netns", "relay": "example"}),
+            ("via=vrf relay=example", {"via": "vrf", "relay": "example"}),
+            ("via=routeros_api relay=192.0.2.1", {"via": "routeros_api", "relay": "192.0.2.1"}),
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(parse_config(f"target {HOST} {options} source={HOST} expect=fail"),
+                                 [["target", HOST, relay, HOST, None, None, "fail"]])
 
     def test_expect_options(self):
         for option, expected in (("", "ok"), ("expect=ok", "ok"), ("expect=fail", "fail")):
@@ -83,33 +117,60 @@ class ConfigTests(unittest.TestCase):
                 parse_config(f"# comment\nweb {HOST} expect={value}")
 
     def test_invalid_options(self):
-        for options, message in (
-            ("tcp=dstport:443 check=unknown", "unknown check"),
-            ("tcp=dstport:443 check=https,/", "expects"),
-            ("tcp=dstport:443 check=tls,one,two", "expects"),
-            ("tcp=dstport:443 check=http,/,OK", "HTTP status"),
-            ("check=tls", "requires tcp"),
-            ("tcp=", "dstport"),
-            ("tcp=port:443", "dstport"),
-            ("tcp=dstport:65536", "dstport"),
+        for target, message in (
+            (f"{HOST} tcp=dstport:443", r"use via=.*port="),
+            (f"{HOST} via=tls port=443 check=tls", r"use via=.*port="),
+            (f"{HOST} via=tcp", r"via=tcp requires port="),
+            (f"{HOST} via=tcp port=", r"port=.*1 to 65535"),
+            (f"{HOST} via=tcp port=0", r"port=.*1 to 65535"),
+            (f"{HOST} via=tcp port=65536", r"port=.*1 to 65535"),
+            (f"{HOST} via=tcp port=1.5", r"port=.*1 to 65535"),
+            (f"{HOST} port=443", r"port=.*requires.*via="),
+            (f"{HOST} via=snmp relay=192.0.2.1 port=53", r"port=.*requires.*via="),
+            (f"{HOST} via=unknown", r"unknown via=.*unknown"),
+            (f"{HOST} via=unknown relay=192.0.2.1", r"unknown via=.*unknown"),
+            (f"{HOST} via=tls port=443 one two", "at most one parameter"),
+            (f"{HOST} via=tls port=443 one,two", "via=tls expects"),
+            (f"{HOST} via=dns port=53", "via=dns expects"),
+            (f"{HOST} via=dns port=53 example.invalid,", "via=dns expects"),
+            (f"{HOST} via=dns port=53 example..invalid,*", "via=dns requires a valid query name"),
+            (f"{HOST} via=tcp port=80 extra", "does not accept a parameter"),
+            (f"{HOST} via=tls-insecure port=443 extra", "does not accept a parameter"),
+            (f"{HOST}/,200 via=http port=80 extra", "does not accept a parameter"),
+            (f"{HOST}/,ready via=https port=443 extra", "does not accept a parameter"),
+            (f"{HOST} extra", "does not accept a parameter"),
+            (f"{HOST} via=snmp relay=192.0.2.1 extra", "does not accept a parameter"),
+            (f"{HOST}/ via=tcp port=80", "paths are only allowed with via=http or via=https"),
+            (f"{HOST}/health", "paths are only allowed with via=http or via=https"),
+            (f"{HOST} via=http port=80", "HOST/PATH,CODE"),
+            (f"{HOST}/health via=http port=80", "HOST/PATH,CODE"),
+            (f"{HOST}/health, via=https port=443", "HOST/PATH,TEXT"),
+            (f"{HOST}/,OK via=http port=80", "valid HTTP status code"),
+            (f"{HOST}/,99 via=http port=80", "valid HTTP status code"),
+            (f"{HOST}/,600 via=http port=80", "valid HTTP status code"),
+            (f"{HOST}/,200,ok via=http port=80", "valid HTTP status code"),
         ):
-            with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, message):
-                parse_config(f"web {HOST} {options}")
+            with self.subTest(target=target), self.assertRaisesRegex(
+                    RuntimeError, r"^line 2 \(web\): .*" + message):
+                parse_config(f"# comment\nweb {target}")
+
+    def test_native_probe_cannot_use_a_relay(self):
+        for via in ("tcp", "tls", "tls-insecure", "http", "https", "dns"):
+            with self.subTest(via=via), self.assertRaisesRegex(
+                    RuntimeError, rf"^line 1 \(web\): via={via} cannot be used with relay="):
+                parse_config(f"web {HOST} relay=192.0.2.1 port=443 via={via}")
 
     def test_target_identity_includes_tcp_and_check(self):
-        def target(tcp, check):
-            return deadman.PingTarget("web", HOST, deadman.OSNAME, tcp=tcp, check=check)
-
-        original = target("dstport:443", "tls")
-        self.assertEqual(original, target("dstport:443", "tls"))
-        self.assertNotEqual(original, target("dstport:8443", "tls"))
-        self.assertNotEqual(original, target("dstport:443", "tls-insecure"))
+        original = config_target(f"web {HOST} via=tls port=443")
+        self.assertEqual(original, config_target(f"web {HOST} port=00443 via=tls"))
+        self.assertNotEqual(original, config_target(f"web {HOST} via=tls port=8443"))
+        self.assertNotEqual(original, config_target(f"web {HOST} via=tls-insecure port=443"))
         self.assertIn("tcp=dstport:443", str(original))
         self.assertIn("check=tls", str(original))
 
-    def test_reload_preserves_history_only_for_unchanged_expectation(self):
-        blocked = f"blocked {HOST} tcp=dstport:443"
-        allowed = f"allowed {HOST} tcp=dstport:443"
+    def test_reload_preserves_history_for_equivalent_targets(self):
+        blocked = f"blocked {HOST} via=tcp port=443"
+        allowed = f"allowed {HOST}/health,200 via=http port=80"
         config = io.StringIO(f"{blocked} expect=fail\n{allowed}\n")
         config.name = "targets"
         with mock.patch.object(deadman, "CursesCtrl"), mock.patch.multiple(
@@ -120,7 +181,8 @@ class ConfigTests(unittest.TestCase):
         negative.snt = 1
         negative.consume_ping_result(deadman.PingResult())
 
-        monitor.addtargets(io.StringIO(f"{blocked} expect=fail\n{allowed} expect=ok\n"))
+        monitor.addtargets(io.StringIO(f"blocked {HOST} expect=fail port=00443 via=tcp\n"
+                                       f"{allowed} expect=ok\n"))
         self.assertIs(monitor.targets[0], negative)
         self.assertEqual(monitor.targets[0].result, ["-"])
         self.assertIs(monitor.targets[1], positive)
@@ -158,6 +220,11 @@ class DisplayTests(unittest.TestCase):
         self.assertTrue(short.startswith("!["))
         self.assertTrue(short.endswith("]:443"))
 
+    def test_http_target_address_excludes_path_and_result(self):
+        target = config_target("web [2001:db8::1]/health,200 via=http port=80")
+        self.assertEqual(deadman.display_address(target.addr, target.ping.tcp_port),
+                         "[2001:db8::1]:80")
+
     def test_negative_address_does_not_shrink_hostname_column(self):
         window = mock.Mock()
         window.getmaxyx.return_value = (10, 72)
@@ -166,8 +233,7 @@ class DisplayTests(unittest.TestCase):
         with mock.patch.object(deadman, "RESULT_STR_LENGTH"):
             for expect in ("ok", "fail"):
                 with self.subTest(expect=expect):
-                    target = deadman.PingTarget(
-                        name, "10.0.16.4", deadman.OSNAME, tcp="dstport:8866", expect=expect)
+                    target = config_target(f"{name} 10.0.16.4 via=tcp port=8866 expect={expect}")
                     screen.update_info([target])
                     self.assertEqual(screen.length_hostname, len(name))
 
@@ -198,7 +264,7 @@ class PtyTests(unittest.TestCase):
             names = {1: "FIRST-ROW", 10: "LAST-INITIAL", 11: "SCROLL-IN",
                      28: "RESIZE-ROW", 40: "END-ROW"}
             config.write_text("".join(
-                f"{names.get(i, f'target-{i:02}')} {HOST} tcp=dstport:{port} check=http,/,200\n"
+                f"{names.get(i, f'target-{i:02}')} {HOST}/,200 via=http port={port}\n"
                 for i in range(1, 41)))
 
             def window_size(rows):
@@ -254,7 +320,7 @@ class PtyTests(unittest.TestCase):
                     os.kill(pid, signal.SIGWINCH)
                     read_until(b"RESIZE-ROW")
 
-                    config.write_text(f"NEW-ROW {HOST} tcp=dstport:{port}\n---\n")
+                    config.write_text(f"NEW-ROW {HOST} via=tcp port={port}\n---\n")
                     os.kill(pid, signal.SIGHUP)
                     read_until(b"NEW-ROW")
 
@@ -290,8 +356,7 @@ class IcmpTests(unittest.IsolatedAsyncioTestCase):
                 [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", (HOST, 0))],
         ]) as resolver, mock.patch.object(asyncio, "create_subprocess_exec",
                                            return_value=process) as spawn:
-            target = deadman.PingTarget("icmp", "no-such-host.invalid", deadman.OSNAME,
-                                        expect="fail")
+            target = config_target("icmp no-such-host.invalid expect=fail")
             resolver.assert_not_called()
             self.assertEqual(await target.async_send(), (0, 0, 1))
             self.assertTrue(target.state)
@@ -401,8 +466,7 @@ class TcpTests(TcpServerTests):
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             port = sock.getsockname()[1]
-        target = deadman.PingTarget("blocked", HOST, deadman.OSNAME,
-                                    tcp=f"dstport:{port}", expect="fail")
+        target = config_target(f"blocked {HOST} via=tcp port={port} expect=fail")
         self.assertEqual(await target.async_send(), (0, 0, 1))
         self.assertTrue(target.state)
         self.assertEqual(target.lossrate, 0)
@@ -410,8 +474,7 @@ class TcpTests(TcpServerTests):
 
     async def test_expect_fail_reports_listener_as_loss(self):
         port = await self.start_http()
-        target = deadman.PingTarget("blocked", HOST, deadman.OSNAME,
-                                    tcp=f"dstport:{port}", expect="fail")
+        target = config_target(f"blocked {HOST} via=tcp port={port} expect=fail")
         await target.async_send()
         self.assertFalse(target.state)
         self.assertEqual(target.lossrate, 100)
@@ -419,9 +482,7 @@ class TcpTests(TcpServerTests):
 
     async def test_expect_fail_uses_check_result(self):
         port = await self.start_http(204)
-        target = deadman.PingTarget("blocked", HOST, deadman.OSNAME,
-                                    tcp=f"dstport:{port}", check="http,/health,200",
-                                    expect="fail")
+        target = config_target(f"blocked {HOST}/health,200 via=http port={port} expect=fail")
         self.assertEqual(await target.async_send(), (0, 0, 1))
         self.assertTrue(target.state)
         self.assertEqual(target.lossrate, 0)
@@ -436,7 +497,7 @@ class TcpTests(TcpServerTests):
         port = await self.start_server(silent)
         loop = asyncio.get_running_loop()
         start = loop.time()
-        self.assert_failure(await probe(port, "http,/,200").async_send())
+        self.assert_failure(await probe(port, "http", f"{HOST}/,200").async_send())
         self.assertAlmostEqual(loop.time() - start, 3, delta=0.5)
         await asyncio.wait_for(disconnected.wait(), 1)
 
@@ -464,23 +525,23 @@ class TcpTests(TcpServerTests):
 
     async def test_http_status(self):
         port = await self.start_http(204)
-        self.assert_success(await probe(port, "http,/health,204").async_send())
-        self.assert_failure(await probe(port, "http,/health,200").async_send())
+        self.assert_success(await probe(port, "http", f"{HOST}/health,204").async_send())
+        self.assert_failure(await probe(port, "http", f"{HOST}/health,200").async_send())
 
     async def test_dns_prefix(self):
         port = await self.start_dns(["127.0.0.2"], ["127.0.0.3", "127.0.1.4"])
-        self.assert_success(await probe(port, "dns,example.invalid,127.0.").async_send())
-        self.assert_success(await probe(port, "dns,example.invalid,*").async_send())
-        self.assert_failure(await probe(port, "dns,example.invalid,127.0.0.").async_send())
+        self.assert_success(await probe(port, "dns", param="example.invalid,127.0.").async_send())
+        self.assert_success(await probe(port, "dns", param="example.invalid,*").async_send())
+        self.assert_failure(await probe(port, "dns", param="example.invalid,127.0.0.").async_send())
         empty_port = await self.start_dns([], ["127.0.0.3"])
-        self.assert_failure(await probe(empty_port, "dns,example.invalid,*").async_send())
+        self.assert_failure(await probe(empty_port, "dns", param="example.invalid,*").async_send())
 
     async def test_dns_needs_both_protocols(self):
         address = ["127.0.0.2"]
         udp_only = await self.start_dns(address, None)
         tcp_only = await self.start_dns(None, address)
         results = await asyncio.gather(*(
-            probe(port, "dns,example.invalid,*").async_send()
+            probe(port, "dns", param="example.invalid,*").async_send()
             for port in (udp_only, tcp_only)))
         for result in results:
             self.assert_failure(result)
@@ -494,7 +555,7 @@ class TcpTests(TcpServerTests):
             return original(HOST, *args, **kwargs)
 
         with mock.patch("socket.getaddrinfo", side_effect=resolve) as resolver:
-            target = probe(port, host="localhost")
+            target = probe(port, address="localhost")
             resolver.assert_not_called()
             self.assert_success(await target.async_send())
             self.assert_success(await target.async_send())
@@ -503,7 +564,7 @@ class TcpTests(TcpServerTests):
     async def test_unresolvable_host(self):
         with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror(
                 socket.EAI_NONAME, "test DNS failure")) as resolver:
-            target = probe(443, host="no-such-host.invalid")
+            target = probe(443, address="no-such-host.invalid")
             resolver.assert_not_called()
             self.assert_failure(await target.async_send())
             self.assertEqual(resolver.call_args.args[0], "no-such-host.invalid")
@@ -513,7 +574,7 @@ class TcpTests(TcpServerTests):
         loop = asyncio.get_running_loop()
         start = loop.time()
         results = await asyncio.gather(*(
-            probe(port, "http,/,200").async_send() for _ in range(20)))
+            probe(port, "http", f"{HOST}/,200").async_send() for _ in range(20)))
         self.assertLess(loop.time() - start, 1.5)
         for result in results:
             self.assert_success(result)
@@ -526,7 +587,8 @@ class TcpTests(TcpServerTests):
             self.skipTest("no file descriptor directory")
         http_port = await self.start_http()
         dns_port = await self.start_dns(["127.0.0.2"], ["127.0.0.3"])
-        targets = (probe(http_port, "http,/,200"), probe(dns_port, "dns,example.invalid,*"))
+        targets = (probe(http_port, "http", f"{HOST}/,200"),
+                   probe(dns_port, "dns", param="example.invalid,*"))
 
         async def round_trip():
             for result in await asyncio.gather(*(target.async_send() for target in targets)):
@@ -559,12 +621,12 @@ class TlsTests(TcpServerTests):
         loop = asyncio.get_running_loop()
         loop.set_debug(False)  # The server expects the untrusted-client alert.
         port = await self.start_http(context=self.context)
-        self.assert_failure(await probe(port, "tls,localhost").async_send())
+        self.assert_failure(await probe(port, "tls", param="localhost").async_send())
         self.assert_success(await probe(port, "tls-insecure").async_send())
 
     async def test_https_body(self):
-        port = await self.start_http(body=b"ready: a=b", context=self.context)
-        self.assert_success(await probe(port, "https,/?a=b,a=b").async_send())
-        self.assert_failure(await probe(port, "https,/,missing").async_send())
+        port = await self.start_http(body=b"status: a=b,ready", context=self.context)
+        self.assert_success(await probe(port, "https", f"{HOST}/?a=b,a=b,ready").async_send())
+        self.assert_failure(await probe(port, "https", f"{HOST}/,missing").async_send())
         error_port = await self.start_http(503, body=b"a=b", context=self.context)
-        self.assert_failure(await probe(error_port, "https,/,a=b").async_send())
+        self.assert_failure(await probe(error_port, "https", f"{HOST}/,a=b").async_send())
