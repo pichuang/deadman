@@ -2,6 +2,8 @@ deadman
 =======
 
 deadman monitors host status using ICMP echo and native TCP probes.
+
+繁體中文白話說明：[README.zh-TW.md](README.zh-TW.md)
 It was originally designed for Interop Tokyo ShowNet and is useful for
 temporary networks such as conferences and events.
 
