@@ -85,6 +85,23 @@ RTT measures only the TCP connection, not name resolution or the
 application check. Connecting has a 2-second limit; the entire probe
 has a 3-second limit.
 
+Negative tests with `expect=fail`
+---------------------------------
+
+Use `expect=fail` for paths that should be blocked. It reverses the result
+of an ICMP or TCP probe, including any `check=`: a failed probe is green
+and does not count as loss; an unexpected success is red and counts as
+loss. A green result confirms the probe failed, not why it failed.
+
+    neg-proxy-tcp8866  10.0.16.4  tcp=dstport:8866 expect=fail
+    neg-endpoint-icmp  10.0.3.8   expect=fail
+    neg-sni-tcp443     10.0.2.53  tcp=dstport:443 check=tls,wrong.contoso.example expect=fail
+
+Negative targets have `!` before their displayed address and show `0`
+for RTT on screen and in logs, with `-` for an expected failure in the
+history. `expect=ok` is the default. Changing the expectation on reload
+starts a new history for that target.
+
 Example: monitoring Azure from on-premises
 ------------------------------------------
 
@@ -105,6 +122,7 @@ It covers these targets, grouped with `---`:
 | Azure VMs | Service port, WinRM over HTTPS | HTTP status code; TLS handshake on 5986 |
 | Azure Bastion | Public IP | ICMP; TLS certificate matches the Bastion host name |
 | Private endpoints | Azure Monitor Private Link Scope, Azure Monitor workspace, Key Vault, Storage, Azure Arc | TLS certificate matches the service host name on 443 |
+| Negative tests | Restricted proxy port, blocked private endpoint, wrong TLS server name | Expect the TCP probe or TLS check to fail |
 
 Lessons from testing this setup, also noted in the file:
 
@@ -121,7 +139,7 @@ Lessons from testing this setup, also noted in the file:
 - Do not monitor RDP (3389). On-premises IPS features may treat frequent
   3389 connections as a port scan and temporarily block RDP to the VM.
   Use WinRM over HTTPS (5986) or another service port.
-- Leave out paths that are blocked by design; they would stay red.
+- Use `expect=fail` to monitor paths that should stay blocked.
 
 
 License

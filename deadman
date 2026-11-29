@@ -85,11 +85,12 @@ BLINK_ARROW = False
 # ToDo: cleanup arguments handling
 
 
-def display_address(address, port = None, limit = MAX_ADDRESS_LENGTH):
-    head, tail = "", ""
+def display_address(address, port = None, limit = MAX_ADDRESS_LENGTH, expect_fail = False):
+    head, tail = "!" if expect_fail else "", ""
     if port is not None:
         if ":" in address:
-            head, tail = "[", "]:%d" % port
+            head += "["
+            tail = "]:%d" % port
         else:
             tail = ":%d" % port
 
@@ -298,7 +299,7 @@ class PingResult:
 class PingTarget:
 
     def __init__(self, name, address, osname, relay = None, source = None,
-                 tcp = None, check = None):
+                 tcp = None, check = None, expect = "ok"):
 
         self.name = name
         self.addr = address
@@ -306,6 +307,7 @@ class PingTarget:
         self.source = source
         self.tcp = tcp
         self.check = check
+        self.expect = expect
         self.state = False
         self.loss = 0
         self.lossrate = 0.0
@@ -316,7 +318,7 @@ class PingTarget:
         self.ttl = 0 # last ttl
         self.result = []
         self.ping = Ping(self.addr, osname, relay = relay, source = source,
-                         tcp = tcp, check = check)
+                         tcp = tcp, check = check, expect = expect)
 
         return
 
@@ -330,13 +332,15 @@ class PingTarget:
             s.append("tcp=%s" % self.tcp)
         if self.check is not None:
             s.append("check=%s" % self.check)
+        if self.expect == "fail":
+            s.append("expect=fail")
         return ':'.join(s)
 
     def __eq__(self, other):
         if not isinstance(other, PingTarget):
             return NotImplemented
-        return (self.name, self.addr, self.relay, self.source, self.tcp, self.check) == (
-            other.name, other.addr, other.relay, other.source, other.tcp, other.check)
+        return (self.name, self.addr, self.relay, self.source, self.tcp, self.check, self.expect) == (
+            other.name, other.addr, other.relay, other.source, other.tcp, other.check, other.expect)
 
     def send(self):
         asyncio.run(self.async_send())
@@ -349,6 +353,10 @@ class PingTarget:
             return self.rtt, self.avg, self.snt
 
     def consume_ping_result(self, res):
+        if self.expect == "fail":
+            success = not res.success
+            res = PingResult(success = success, errcode = PING_SUCCESS if success else PING_FAILED)
+
         if res.success:
             # Ping Success
             self.state = True
@@ -383,6 +391,9 @@ class PingTarget:
             # ping timeout
             return "X"
 
+        if self.expect == "fail":
+            return "-"
+
         if res.rtt < RTT_SCALE * 1: return "▁"
         if res.rtt < RTT_SCALE * 2: return "▂"
         if res.rtt < RTT_SCALE * 3: return "▃"
@@ -415,7 +426,7 @@ SEPARATOR = Separator()
 class Ping:
 
     def __init__(self, addr, osname, timeout = 1.0,
-                 relay = None, source = None, tcp = None, check = None):
+                 relay = None, source = None, tcp = None, check = None, expect = "ok"):
 
         self.addr = addr
         self.osname = osname
@@ -424,18 +435,19 @@ class Ping:
         self.timeout = timeout
         self.tcp = tcp
         self.check = check
+        self.expect = expect
         self.tcp_port, self.check_spec = parse_tcp_options(tcp, check)
 
-        if self.tcp_port is None:
+        if self.tcp_port is not None:
+            kind = self.check_spec[0] if self.check_spec else None
+            self.tls_context = tcp_tls_context(kind == "tls") if kind in (
+                "tls", "tls-insecure", "https") else None
+        elif self.expect != "fail":
             self.ipversion = whichipversion(self.addr)
             if not self.ipversion:
                 raise RuntimeError("invalid IP address '%s'" % self.addr)
 
             self.pingcmd = pingcmd(osname, self.ipversion)
-        else:
-            kind = self.check_spec[0] if self.check_spec else None
-            self.tls_context = tcp_tls_context(kind == "tls") if kind in (
-                "tls", "tls-insecure", "https") else None
 
         return
 
@@ -443,6 +455,15 @@ class Ping:
     async def async_send(self):
         if self.tcp_port is not None:
             return await self.sendTcp()
+
+        if self.expect == "fail":
+            # Resolve during the probe so a lookup failure counts as a result.
+            ipversion = await asyncio.to_thread(whichipversion, self.addr)
+            if not ipversion:
+                return PingResult()
+            ping_command = pingcmd(self.osname, ipversion)
+        else:
+            ping_command = self.pingcmd
 
         # Build 'ping' command arguments
         cmd = []
@@ -483,7 +504,7 @@ class Ping:
 
             cmd += [self.relay["relay"]]
 
-        cmd += self.pingcmd
+        cmd += ping_command
 
         # specifying source interface
         if self.source:
@@ -736,17 +757,21 @@ class CursesCtrl():
 
         hlen = len("HOSTNAME")
         alen = len("ADDRESS")
+        marked_alen = alen
         for target in targets:
             if target is not SEPARATOR:
                 hlen = max(hlen, len(target.name))
-                alen = max(alen, len(display_address(target.addr, target.ping.tcp_port)))
+                address_len = len(display_address(target.addr, target.ping.tcp_port))
+                alen = max(alen, address_len)
+                if target.expect == "fail":
+                    marked_alen = max(marked_alen, min(MAX_ADDRESS_LENGTH, address_len + 1))
         hlen = min(hlen, MAX_HOSTNAME_LENGTH)
         values_width = len(" LOSS  RTT  AVG  SNT  ")
         # Leave room for values and history without overwriting the address.
         min_history = 10
         available = self.x - len(ARROW) - values_width - min_history - 3
         hlen = min(hlen, max(len("HOSTNAME"), available - alen))
-        alen = min(alen, max(len("[0]:65535"), available - hlen))
+        alen = min(max(alen, marked_alen), max(len("[0]:65535"), available - hlen))
         self.start_hostname = len(ARROW)
         self.length_hostname = hlen
         self.start_address = self.start_hostname + self.length_hostname + 1
@@ -837,8 +862,8 @@ class CursesCtrl():
         self.waddstr(linenum, self.start_hostname,
                      target.name[0:self.length_hostname], line_color)
         self.waddstr(linenum, self.start_address,
-                     display_address(target.addr, target.ping.tcp_port, self.length_address),
-                     line_color)
+                     display_address(target.addr, target.ping.tcp_port, self.length_address,
+                                     expect_fail = target.expect == "fail"), line_color)
         self.waddstr(linenum, self.ref_start, values_str, line_color)
 
         for n, result in enumerate(target.result[:max(0, self.x - self.res_start - 1)]):
@@ -890,13 +915,13 @@ class Deadman:
         with configfile:
             targetlist = self.gettargetlist(configfile)
 
-        for name, addr, relay, source, tcp, check in targetlist:
+        for name, addr, relay, source, tcp, check, expect in targetlist:
             if re.fullmatch(r"-+", name):
                 newtargets.append(SEPARATOR)
             else:
                 newtargets.append(PingTarget(name, addr, relay.get("os", OSNAME),
                                              relay = relay, source = source,
-                                             tcp = tcp, check = check))
+                                             tcp = tcp, check = check, expect = expect))
 
         with self.screen_lock:
             oldtargets = self.targets
@@ -1022,6 +1047,7 @@ class Deadman:
             source = None
             tcp = None
             check = None
+            expect = "ok"
             relay = {}
             for s in ss:
                 if "=" not in s:
@@ -1037,12 +1063,17 @@ class Deadman:
                     tcp = value
                 elif key == "check":
                     check = value
+                elif key == "expect":
+                    if value not in ("ok", "fail"):
+                        raise RuntimeError("line %d (%s): invalid expect value %r; use ok or fail"
+                                           % (lineno, name, value))
+                    expect = value
 
             try:
                 parse_tcp_options(tcp, check)
             except RuntimeError as exc:
                 raise RuntimeError("line %d (%s): %s" % (lineno, name, exc)) from exc
-            targetlist.append([name, addr, relay, source, tcp, check])
+            targetlist.append([name, addr, relay, source, tcp, check, expect])
 
         return targetlist
 

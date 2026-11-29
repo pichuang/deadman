@@ -69,7 +69,18 @@ class DatagramResponder(asyncio.DatagramProtocol):
 class ConfigTests(unittest.TestCase):
     def test_equals_in_value(self):
         [target] = parse_config("web 127.0.0.1 tcp=dstport:443 check=https,/?a=b,a=b")
-        self.assertEqual(target[-1], "https,/?a=b,a=b")
+        self.assertEqual(target[-2], "https,/?a=b,a=b")
+
+    def test_expect_options(self):
+        for option, expected in (("", "ok"), ("expect=ok", "ok"), ("expect=fail", "fail")):
+            with self.subTest(option=option):
+                [target] = parse_config(f"web {HOST} {option}")
+                self.assertEqual(target[-1], expected)
+
+        for value in ("", "FAIL", "maybe"):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    RuntimeError, r"^line 2 \(web\): invalid expect value"):
+                parse_config(f"# comment\nweb {HOST} expect={value}")
 
     def test_invalid_options(self):
         for options, message in (
@@ -96,6 +107,29 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("tcp=dstport:443", str(original))
         self.assertIn("check=tls", str(original))
 
+    def test_reload_preserves_history_only_for_unchanged_expectation(self):
+        blocked = f"blocked {HOST} tcp=dstport:443"
+        allowed = f"allowed {HOST} tcp=dstport:443"
+        config = io.StringIO(f"{blocked} expect=fail\n{allowed}\n")
+        config.name = "targets"
+        with mock.patch.object(deadman, "CursesCtrl"), mock.patch.multiple(
+                deadman.signal, signal=mock.DEFAULT, siginterrupt=mock.DEFAULT):
+            monitor = deadman.Deadman(None, config)
+
+        negative, positive = monitor.targets
+        negative.snt = 1
+        negative.consume_ping_result(deadman.PingResult())
+
+        monitor.addtargets(io.StringIO(f"{blocked} expect=fail\n{allowed} expect=ok\n"))
+        self.assertIs(monitor.targets[0], negative)
+        self.assertEqual(monitor.targets[0].result, ["-"])
+        self.assertIs(monitor.targets[1], positive)
+
+        monitor.addtargets(io.StringIO(f"{blocked}\n{allowed} expect=ok\n"))
+        self.assertIsNot(monitor.targets[0], negative)
+        self.assertEqual(monitor.targets[0].result, [])
+        self.assertIs(monitor.targets[1], positive)
+
 
 class DisplayTests(unittest.TestCase):
     def test_address_format(self):
@@ -114,6 +148,28 @@ class DisplayTests(unittest.TestCase):
             self.assertEqual(len(short), deadman.MAX_ADDRESS_LENGTH)
             self.assertIn("..", short)
             self.assertTrue(short.endswith(suffix))
+
+    def test_negative_address_format(self):
+        self.assertEqual(deadman.display_address(HOST, expect_fail=True), "!127.0.0.1")
+        self.assertEqual(deadman.display_address(HOST, 8866, expect_fail=True),
+                         "!127.0.0.1:8866")
+        short = deadman.display_address("2001:db8:abcd:1234::1", 443, 20, expect_fail=True)
+        self.assertEqual(len(short), 20)
+        self.assertTrue(short.startswith("!["))
+        self.assertTrue(short.endswith("]:443"))
+
+    def test_negative_address_does_not_shrink_hostname_column(self):
+        window = mock.Mock()
+        window.getmaxyx.return_value = (10, 72)
+        screen = deadman.CursesCtrl(window)
+        name = "twenty-character-tag"
+        with mock.patch.object(deadman, "RESULT_STR_LENGTH"):
+            for expect in ("ok", "fail"):
+                with self.subTest(expect=expect):
+                    target = deadman.PingTarget(
+                        name, "10.0.16.4", deadman.OSNAME, tcp="dstport:8866", expect=expect)
+                    screen.update_info([target])
+                    self.assertEqual(screen.length_hostname, len(name))
 
     def test_scroll_clamps_to_viewport(self):
         self.assertEqual(deadman.clamp_scroll(-1, 40, 10), 0)
@@ -224,6 +280,31 @@ class PtyTests(unittest.TestCase):
                     os.waitpid(pid, 0)
 
 
+class IcmpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_expect_fail_counts_resolution_failure_but_not_icmp_reply(self):
+        process = mock.Mock()
+        process.wait = mock.AsyncMock()
+        process.communicate = mock.AsyncMock(return_value=(b"ttl=64 time=1.5 ms", b""))
+        with mock.patch.object(socket, "getaddrinfo", side_effect=[
+                socket.gaierror(socket.EAI_NONAME, "test DNS failure"),
+                [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", (HOST, 0))],
+        ]) as resolver, mock.patch.object(asyncio, "create_subprocess_exec",
+                                           return_value=process) as spawn:
+            target = deadman.PingTarget("icmp", "no-such-host.invalid", deadman.OSNAME,
+                                        expect="fail")
+            resolver.assert_not_called()
+            self.assertEqual(await target.async_send(), (0, 0, 1))
+            self.assertTrue(target.state)
+            self.assertEqual(target.lossrate, 0)
+            spawn.assert_not_awaited()
+
+            await target.async_send()
+            self.assertFalse(target.state)
+            self.assertEqual(target.lossrate, 50)
+            self.assertEqual(target.result, ["X", "-"])
+            spawn.assert_awaited_once()
+
+
 class TcpServerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.clients = set()
@@ -315,6 +396,35 @@ class TcpTests(TcpServerTests):
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             self.assert_failure(await probe(sock.getsockname()[1]).async_send())
+
+    async def test_expect_fail_passes_on_closed_port(self):
+        with socket.socket() as sock:
+            sock.bind((HOST, 0))
+            port = sock.getsockname()[1]
+        target = deadman.PingTarget("blocked", HOST, deadman.OSNAME,
+                                    tcp=f"dstport:{port}", expect="fail")
+        self.assertEqual(await target.async_send(), (0, 0, 1))
+        self.assertTrue(target.state)
+        self.assertEqual(target.lossrate, 0)
+        self.assertEqual(target.result, ["-"])
+
+    async def test_expect_fail_reports_listener_as_loss(self):
+        port = await self.start_http()
+        target = deadman.PingTarget("blocked", HOST, deadman.OSNAME,
+                                    tcp=f"dstport:{port}", expect="fail")
+        await target.async_send()
+        self.assertFalse(target.state)
+        self.assertEqual(target.lossrate, 100)
+        self.assertEqual(target.result, ["X"])
+
+    async def test_expect_fail_uses_check_result(self):
+        port = await self.start_http(204)
+        target = deadman.PingTarget("blocked", HOST, deadman.OSNAME,
+                                    tcp=f"dstport:{port}", check="http,/health,200",
+                                    expect="fail")
+        self.assertEqual(await target.async_send(), (0, 0, 1))
+        self.assertTrue(target.state)
+        self.assertEqual(target.lossrate, 0)
 
     async def test_check_timeout_closes_client(self):
         disconnected = asyncio.Event()
